@@ -143,12 +143,23 @@ A350Map::A350Map(const std::filesystem::path& assets):p_(std::make_unique<Impl>(
     }
 }
 A350Map::A350Map(const std::filesystem::path& assets,const IndexEntry& e,
-                 const std::filesystem::path& buildings,const std::atomic<bool>* cancel):A350Map(assets) {
+                 const std::filesystem::path& buildings,const std::atomic<bool>* cancel,
+                 const std::vector<RampParkingStripe>& ramp_stripes):A350Map(assets) {
     OANS_TRACE_SCOPE();
     auto& p=*p_;p.cancel=cancel;auto L=p.L;
     OANS_TRACE("Lua a350_load airport="+e.icao+" apt="+e.file.u8string()+" buildings="+buildings.u8string());
     lua_getglobal(L,"a350_load");p.string(e.file.u8string());lua_pushinteger(L,e.offset);p.string(e.icao);
-    p.string((assets/"a350").u8string());p.string(buildings.u8string());p.check(lua_pcall(L,5,9,0));
+    p.string((assets/"a350").u8string());p.string(buildings.u8string());
+    lua_createtable(L,static_cast<int>(ramp_stripes.size()),0);
+    int i=0;
+    for(const auto& stripe:ramp_stripes) {
+        lua_createtable(L,3,0);
+        lua_pushnumber(L,stripe.origin.lat);lua_rawseti(L,-2,1);
+        lua_pushnumber(L,stripe.origin.lon);lua_rawseti(L,-2,2);
+        lua_pushnumber(L,stripe.heading);lua_rawseti(L,-2,3);
+        lua_rawseti(L,-2,++i);
+    }
+    p.check(lua_pcall(L,6,9,0));
     p.lat=lua_tonumber(L,1);p.lon=lua_tonumber(L,2);
     p.stats={int(lua_tointeger(L,3)),int(lua_tointeger(L,4)),int(lua_tointeger(L,5)),int(lua_tointeger(L,6)),int(lua_tointeger(L,7))};
     if(lua_isnumber(L,8)&&lua_isnumber(L,9))p.tower=Geo{lua_tonumber(L,8),lua_tonumber(L,9)};

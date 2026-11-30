@@ -1,7 +1,9 @@
 // Developer menu order. Edit with scripts/menu-arrange.ps1, then rebuild the plugin.
 // OANS_MENU(stable_id, parent_id, label, action_id); action 0 creates a submenu.
 OANS_MENU(map_window, root, "Popup OANS", 1)
-OANS_MENU(route_plan, root, "Popup Route Plan", 30)
+OANS_MENU(extra_features, root, "Extra Features", 0)
+OANS_MENU(route_plan, extra_features, "Taxi Route Planner", 30)
+OANS_MENU(btv, extra_features, "BTV", 43)
 OANS_MENU(settings, root, "Setting", 0)
 OANS_MENU(detail_quality, settings, "Detail Quality", 0)
 OANS_MENU(detail_ultra, detail_quality, "Ultra", 34)

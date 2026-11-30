@@ -16,7 +16,8 @@ inline const char* localized_menu_label(std::string_view id,const char* english,
     if(!chinese)return english;
     struct Translation {std::string_view id;const char* text;};
     static constexpr Translation translations[]={
-        {"map_window","弹出机场地图"},{"route_plan","弹出滑行路线规划"},
+        {"map_window","弹出机场地图"},{"extra_features","额外功能"},
+        {"route_plan","滑行路线规划"},
         {"settings","设置"},{"language","语言"},
         {"detail_quality","细节质量"},{"detail_ultra","极致"},{"detail_max","最高"},
         {"detail_xhigh","超高"},{"detail_high","高 (推荐)"},{"detail_medium","中"},{"detail_low","低"},

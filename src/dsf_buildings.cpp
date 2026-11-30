@@ -18,6 +18,7 @@ extern "C" {
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -25,6 +26,7 @@ extern "C" {
 namespace oans {
 namespace {
 constexpr size_t max_tile_bytes=512*1024*1024;
+constexpr auto ramp_stripe_resource="lib/airport/ramp_equipment/ramp_parking_stripe.obj";
 struct Bounds {double west=180,south=90,east=-180,north=-90;};
 struct Point {double lon,lat,cx,cy;};
 struct Building {std::string resource,kind;double height;std::vector<Point> ring;};
@@ -35,8 +37,10 @@ struct Tile {
     const std::atomic<bool>* cancel=nullptr;
     Bounds bounds;
     std::vector<std::string> definitions;
+    std::vector<bool> stripe_definitions;
     std::vector<Building> buildings;
-    std::vector<Exclusion> exclusions;
+    std::vector<RampParkingStripe> ramp_stripes;
+    std::vector<Exclusion> exclusions,object_exclusions;
     std::vector<std::string> filters;
     std::vector<std::vector<Point>> rings;
     std::string airport,resource,kind;
@@ -88,6 +92,17 @@ std::vector<Point> flatten(std::vector<Point> v) {
 bool canceled(void* ref) {return static_cast<Tile*>(ref)->cancel->load();}
 int ignore_def(const char*,void* ref) {return !canceled(ref);}
 int polygon_def(const char* path,void* ref) {static_cast<Tile*>(ref)->definitions.emplace_back(path);return !canceled(ref);}
+int object_def(const char* path,void* ref) {
+    auto& t=*static_cast<Tile*>(ref);
+    t.stripe_definitions.push_back(lower(path)==ramp_stripe_resource);
+    return !canceled(ref);
+}
+void add_object(unsigned int index,double* p,obj_elev_mode,void* ref) {
+    auto& t=*static_cast<Tile*>(ref);
+    if(t.filtered||index>=t.stripe_definitions.size()||!t.stripe_definitions[index])return;
+    if(!valid(p[0],p[1])||!std::isfinite(p[2])||!Exclusion{t.bounds}.contains({p[0],p[1],0,0}))return;
+    t.ramp_stripes.push_back({{p[1],p[0]},p[2]});
+}
 bool next_pass(int,void* ref) {return !canceled(ref);}
 void property(const char* key,const char* value,void* ref) {
     auto& t=*static_cast<Tile*>(ref);const std::string name=key;
@@ -95,11 +110,12 @@ void property(const char* key,const char* value,void* ref) {
     if(name=="sim/filter/aptid") {
         t.filters.emplace_back(value);t.property_filtered=t.overridden&&t.airport==value;
     }
-    if(name=="sim/exclude_fac"&&!t.property_filtered) {
+    if((name=="sim/exclude_fac"||name=="sim/exclude_obj")&&!t.property_filtered) {
         std::string s=value;std::replace(s.begin(),s.end(),'/',' ');
         std::istringstream in(s);in.imbue(std::locale::classic());Exclusion e;
         if(in>>e.box.west>>e.box.south>>e.box.east>>e.box.north)
-            if(valid(e.box.west,e.box.south)&&valid(e.box.east,e.box.north)&&e.box.west<=e.box.east&&e.box.south<=e.box.north)t.exclusions.push_back(e);
+            if(valid(e.box.west,e.box.south)&&valid(e.box.east,e.box.north)&&e.box.west<=e.box.east&&e.box.south<=e.box.north)
+                (name=="sim/exclude_obj"?t.object_exclusions:t.exclusions).push_back(e);
     }
 }
 void filter(int index,void* ref) {
@@ -179,6 +195,40 @@ unsigned le32(const char* p) {
     const auto* b=reinterpret_cast<const unsigned char*>(p);
     return unsigned(b[0])|(unsigned(b[1])<<8)|(unsigned(b[2])<<16)|(unsigned(b[3])<<24);
 }
+std::string_view find_atom(std::string_view bytes,std::string_view id) {
+    while(!bytes.empty()) {
+        if(bytes.size()<8)throw std::runtime_error("truncated DSF atom header");
+        const auto size=le32(bytes.data()+4);
+        if(size<8||size>bytes.size())throw std::runtime_error("invalid DSF atom size");
+        if(bytes.substr(0,4)==id)return bytes.substr(8,size-8);
+        bytes.remove_prefix(size);
+    }
+    return {};
+}
+std::string_view next_string(std::string_view& table) {
+    const auto n=table.find('\0');
+    if(n==std::string_view::npos)throw std::runtime_error("unterminated DSF string table");
+    const auto value=table.substr(0,n);
+    table.remove_prefix(n+1);
+    return value;
+}
+bool has_stripe_definition(std::string_view atoms) {
+    auto definitions=find_atom(find_atom(atoms,"NFED"),"TJBO");
+    while(!definitions.empty()) {
+        const auto path=next_string(definitions);
+        if(path.size()==std::strlen(ramp_stripe_resource)&&lower(std::string(path))==ramp_stripe_resource)return true;
+    }
+    return false;
+}
+void read_tile_properties(std::string_view atoms,Tile& tile) {
+    auto properties=find_atom(find_atom(atoms,"DAEH"),"PORP");
+    while(!properties.empty()) {
+        const auto key=next_string(properties);
+        const auto value=next_string(properties);
+        // DSF strings are null terminated in the backing buffer.
+        property(key.data(),value.data(),&tile);
+    }
+}
 void validate_atoms(const char* first,const char* end,size_t& decoded_bytes) {
     for(const char* p=first;p<end;) {
         if(end-p<8)throw std::runtime_error("truncated DSF atom header");
@@ -254,8 +304,8 @@ std::vector<std::filesystem::path> dsf_scenery_packs(const std::filesystem::path
     return packs;
 }
 
-DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexEntry& entry,
-                                  const std::filesystem::path& cache_directory,const std::atomic<bool>& cancel) {
+static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const IndexEntry& entry,
+                                     const std::filesystem::path* cache_directory,const std::atomic<bool>& cancel) {
     DsfExtraction result;
     if(cancel.load())return result;
     const auto airport=load_airport(entry);Bounds bounds;
@@ -269,7 +319,7 @@ DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexE
     bounds.west-=dx;bounds.east+=dx;bounds.south-=dy;bounds.north+=dy;
     if(!valid(bounds.west,bounds.south)||!valid(bounds.east,bounds.north)||bounds.east-bounds.west>2||bounds.north-bounds.south>2)
         throw std::runtime_error("airport DSF bounds invalid or exceed two degrees");
-    std::vector<Building> buildings;std::vector<Exclusion> exclusions;std::vector<std::string> sources;
+    std::vector<Building> buildings;std::vector<Exclusion> exclusions,object_exclusions;std::vector<std::string> sources;
     std::set<std::string> base_tiles;std::string errors;
     const auto owner=entry.file.parent_path().parent_path().lexically_normal();
     auto packs=dsf_scenery_packs(root);
@@ -277,6 +327,7 @@ DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexE
     const size_t owner_priority=static_cast<size_t>(owner_it-packs.begin());
     for(size_t priority=0;priority<packs.size()&&!cancel.load();++priority) {
         const auto& pack=packs[priority];std::vector<Exclusion> pack_exclusions;
+        std::vector<Exclusion> pack_object_exclusions;
         for(int lat=int(std::floor(bounds.south));lat<=int(std::floor(bounds.north))&&!cancel.load();++lat)
         for(int lon=int(std::floor(bounds.west));lon<=int(std::floor(bounds.east))&&!cancel.load();++lon) {
             const auto name=tile_name(lat,lon);if(base_tiles.count(name))continue;
@@ -288,12 +339,23 @@ DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexE
                 OANS_TRACE("DSF tile read/decompress "+file.u8string());
                 auto data=read_tile(file,cancel);if(cancel.load())return {};
                 if(data.size()<28||std::memcmp(data.data(),"XPLNEDSF",8))throw std::runtime_error("invalid uncompressed DSF header");
+                const std::string_view atoms(data.data()+12,data.size()-28);
+                const bool has_stripes=has_stripe_definition(atoms);
+                if(!cache_directory&&!has_stripes) {
+                    // Exclusions and base-tile priority still matter. Skip decoding
+                    // the point pools of tiles that cannot contain parking stripes.
+                    read_tile_properties(atoms,t);
+                    pack_object_exclusions.insert(pack_object_exclusions.end(),t.object_exclusions.begin(),t.object_exclusions.end());
+                    if(!t.overlay)base_tiles.insert(name);
+                    continue;
+                }
                 size_t decoded_bytes=0;validate_atoms(data.data()+12,data.data()+data.size()-16,decoded_bytes);
                 DSFCallbacks_t cb{};cb.Cancel_f=canceled;cb.NextPass_f=next_pass;
-                cb.AcceptTerrainDef_f=ignore_def;cb.AcceptObjectDef_f=ignore_def;cb.AcceptNetworkDef_f=ignore_def;cb.AcceptRasterDef_f=ignore_def;
-                cb.AcceptPolygonDef_f=polygon_def;cb.AcceptProperty_f=property;cb.SetFilter_f=filter;
+                cb.AcceptTerrainDef_f=ignore_def;cb.AcceptObjectDef_f=object_def;cb.AcceptNetworkDef_f=ignore_def;cb.AcceptRasterDef_f=ignore_def;
+                cb.AcceptPolygonDef_f=cache_directory?polygon_def:ignore_def;cb.AcceptProperty_f=property;cb.SetFilter_f=filter;
+                cb.AddObjectWithMode_f=add_object;
                 cb.BeginPolygon_f=begin_polygon;cb.BeginPolygonWinding_f=begin_ring;cb.AddPolygonPoint_f=point;cb.EndPolygonWinding_f=end_ring;cb.EndPolygon_f=end_polygon;
-                const int passes[]={dsf_CmdProps|dsf_CmdDefs|dsf_CmdPolys,0};
+                const int passes[]={dsf_CmdProps|dsf_CmdDefs|(has_stripes?dsf_CmdObjects:0)|(cache_directory?dsf_CmdPolys:0),0};
                 OANS_TRACE("DSFReadMem begin bytes="+std::to_string(data.size()));
                 const int code=DSFReadMem(data.data(),data.data()+data.size(),&cb,passes,&t);
                 OANS_TRACE("DSFReadMem result="+std::to_string(code));
@@ -304,21 +366,30 @@ DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexE
                     const bool excluded=std::any_of(exclusions.begin(),exclusions.end(),[&](const Exclusion& e){return std::any_of(b.ring.begin(),b.ring.end(),[&](const Point& p){return e.contains(p);});});
                     if(!excluded)buildings.push_back(std::move(b));
                 }
+                for(const auto& stripe:t.ramp_stripes) {
+                    const Point p{stripe.origin.lon,stripe.origin.lat,0,0};
+                    const bool excluded=std::any_of(object_exclusions.begin(),object_exclusions.end(),
+                        [&](const Exclusion& e){return e.contains(p);});
+                    if(!excluded)result.ramp_stripes.push_back(stripe);
+                }
                 pack_exclusions.insert(pack_exclusions.end(),t.exclusions.begin(),t.exclusions.end());
+                pack_object_exclusions.insert(pack_object_exclusions.end(),t.object_exclusions.begin(),t.object_exclusions.end());
                 if(!t.overlay)base_tiles.insert(name);
             } catch(const std::exception& e) {OANS_TRACE("DSF tile error="+std::string(e.what()));if(!errors.empty())errors+="; ";errors+=file.u8string()+": "+e.what();}
         }
         exclusions.insert(exclusions.end(),pack_exclusions.begin(),pack_exclusions.end());
+        object_exclusions.insert(object_exclusions.end(),pack_object_exclusions.begin(),pack_object_exclusions.end());
     }
     if(cancel.load())return {};
+    if(!cache_directory)return result;
     result.buildings=buildings.size();
     result.terminals=std::count_if(buildings.begin(),buildings.end(),[](const Building& b){return b.kind=="terminal";});
     if(buildings.empty()) {result.note="runtime scenery DSF extraction found no usable facade footprints ("+std::to_string(result.tiles)+" tiles)";
         if(!errors.empty())result.note+="; "+errors;
         return result;
     }
-    std::filesystem::create_directories(cache_directory);
-    result.cache=cache_directory/("dsf_buildings_"+entry.icao+".json");
+    std::filesystem::create_directories(*cache_directory);
+    result.cache=*cache_directory/("dsf_buildings_"+entry.icao+".json");
     auto temporary=result.cache;temporary+=".extracting";
     try {
         std::ofstream out(temporary,std::ios::binary|std::ios::trunc);out.imbue(std::locale::classic());
@@ -344,5 +415,15 @@ DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexE
     result.note="Building source: extracted runtime scenery DSF: "+std::to_string(result.buildings)+" footprints ("+std::to_string(result.terminals)+" terminals), "+std::to_string(result.tiles)+" tiles";
     if(!errors.empty())result.note+="; skipped unreadable tiles: "+errors;
     return result;
+}
+
+DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexEntry& entry,
+                                  const std::filesystem::path& cache_directory,const std::atomic<bool>& cancel) {
+    return scan_runtime_dsf(root,entry,&cache_directory,cancel);
+}
+
+std::vector<RampParkingStripe> read_ramp_parking_stripes(const std::filesystem::path& root,
+    const IndexEntry& entry,const std::atomic<bool>& cancel) {
+    return scan_runtime_dsf(root,entry,nullptr,cancel).ramp_stripes;
 }
 }

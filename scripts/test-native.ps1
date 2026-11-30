@@ -50,6 +50,9 @@ I
 1201 30.0 120.02 both 1
 1201 30.001 120.02 both 2
 1202 1 2 twoway taxiway A1
+120 A1 Painted centerline
+111 30.0 120.02 60
+115 30.001 120.02
 1300 30.001 120.001 90 gate jets A1
 1301 C airline
 1300 30.001 120.002 90 gate jets A2
@@ -68,6 +71,15 @@ I
 1201 31.01 120.0 both 1
 1201 31.01 120.001 both 2
 1202 1 2 twoway taxiway A1
+120 A1 Painted runway exit
+111 31.009720 120.0000000 60
+111 31.009786 120.0000107 60
+111 31.009847 120.0000423 60
+111 31.009900 120.0000924 60
+111 31.009940 120.0001580 60
+111 31.009965 120.0002330 60
+111 31.009975 120.0003140 60
+115 31.009975 120.0010000
 1300 31.01 120.002 270 gate jets Gate990Heavy
 1301 C airline
 1 0 0 0 NEAR_ID Nearby Test Airport
@@ -105,6 +117,10 @@ try {
         & (Join-Path $testRoot 'plugin_host.exe') (Join-Path $testRoot 'XPLM_64.dll') (Join-Path $package '64\win.xpl') (Join-Path $testRoot 'sim') (Join-Path $AircraftPath 'a320.acf') @extra
         if($LASTEXITCODE -ne 0){throw "Native lifecycle failed: $Mode"}
     }
+    Invoke-IsolatedHost 'auto-taxi'
+    Invoke-IsolatedHost 'auto-taxi-toliss'
+    Invoke-IsolatedHost 'btv'
+    if(Test-Path -LiteralPath $dsfCache){Remove-Item -LiteralPath $dsfCache}
     Invoke-IsolatedHost
     if ($LASTEXITCODE -ne 0) { throw 'Native plugin lifecycle tests failed' }
     Invoke-IsolatedHost 'a359'

@@ -643,7 +643,68 @@ local LINE_CLASS = { [1] = "cl", [10] = "cl", [51] = "cl", [60] = "cl",
                      [6] = "ils_hold", [14] = "ils_hold", [56] = "ils_hold", [64] = "ils_hold" }
 local LIGHT_CLASS = { [101] = "cl", [105] = "cl", [107] = "cl", [108] = "cl", [103] = "hold", [104] = "hold" }
 
-function build_geo(apt)
+-- OBJ8 local -Z points along the DSF heading. Distances are from the OBJ origin
+-- to the ends of the paint, including the square at the forward end.
+local RAMP_STRIPE_START, RAMP_STRIPE_END = -4.0, 38.1
+
+local function add_ramp_stripes(G, placements)
+    local axes = {}
+    local tolerance = 0.65
+    for _, placement in ipairs(placements) do
+        local x, y = G.W(placement[1], placement[2])
+        local heading = placement[3] * D2R
+        local dx, dy = math.sin(heading), math.cos(heading)
+        axes[#axes + 1] = {x, y, dx, dy}
+        local ax, ay = x + dx * RAMP_STRIPE_START, y + dy * RAMP_STRIPE_START
+        local bx, by = x + dx * RAMP_STRIPE_END, y + dy * RAMP_STRIPE_END
+        local xmin, xmax = math.min(ax, bx) - tolerance, math.max(ax, bx) + tolerance
+        local ymin, ymax = math.min(ay, by) - tolerance, math.max(ay, by) + tolerance
+        local covered = {}
+        for _, c in ipairs(G.tl) do
+            if c.maxx >= xmin and c.minx <= xmax and c.maxy >= ymin and c.miny <= ymax then
+                for k = 1, #c.xs - 1 do
+                    local px, py = c.xs[k] - x, c.ys[k] - y
+                    local qx, qy = c.xs[k + 1] - x, c.ys[k + 1] - y
+                    local p, q = px * dx + py * dy, qx * dx + qy * dy
+                    local pn, qn = px * dy - py * dx, qx * dy - qy * dx
+                    local along, across = math.abs(q - p), math.abs(qn - pn)
+                    -- A crossing line has a different direction and covers no interval.
+                    if along > 0 and across <= along * 0.2 then
+                        if p > q then p, q, pn, qn = q, p, qn, pn end
+                        local lo, hi = math.max(p, RAMP_STRIPE_START), math.min(q, RAMP_STRIPE_END)
+                        -- Clip to the strip around the axis, including paint that curves away.
+                        if qn ~= pn then
+                            local a = p + (q - p) * (-tolerance - pn) / (qn - pn)
+                            local b = p + (q - p) * ( tolerance - pn) / (qn - pn)
+                            lo, hi = math.max(lo, math.min(a, b)), math.min(hi, math.max(a, b))
+                        elseif math.abs(pn) > tolerance then
+                            hi = lo
+                        end
+                        if hi > lo then covered[#covered + 1] = {lo, hi} end
+                    end
+                end
+                geo_tick(#c.xs)
+            end
+        end
+        table.sort(covered, function(a, b) return a[1] < b[1] end)
+        local function add_gap(lo, hi)
+            if hi - lo <= 0.05 then return end
+            local xs, ys = {x + dx * lo, x + dx * hi}, {y + dy * lo, y + dy * hi}
+            add_chunks(G.tl, xs, ys)
+            add_chunks(G.tl_m, xs, ys)
+        end
+        local start = RAMP_STRIPE_START
+        for _, interval in ipairs(covered) do
+            add_gap(start, interval[1])
+            start = math.max(start, interval[2])
+        end
+        add_gap(start, RAMP_STRIPE_END)
+        geo_tick(#G.tl)
+    end
+    return axes
+end
+
+function build_geo(apt, ramp_stripes)
     local G = { pave = {}, pave_m = {}, pave_c = {}, polys = {}, tl = {}, tl_m = {}, tl_c = {}, hold = {},
                 ils_hold = {}, taxi_hold = {}, stands = {}, terms = {},
                 dash_y = {}, road = {}, wline = {}, n_white = 0,
@@ -959,6 +1020,8 @@ function build_geo(apt)
         if not e.rwy then add_chunks(G.tw_net, { e.x1, e.x2 }, { e.y1, e.y2 }) end
     end
 
+    local stripe_axes = add_ramp_stripes(G, ramp_stripes or {})
+
     ---------------------------------------------------------------------------
     -- Parkpositionen: Flaechen (grau, ueberlappende zusammengefasst), gerade Einfahrlinien, Namen
     ---------------------------------------------------------------------------
@@ -1224,13 +1287,23 @@ function build_geo(apt)
         local made = {}
         for _, st in ipairs(stands) do
             local has = false
+            for _, stripe in ipairs(stripe_axes) do
+                local dx, dy = stripe[3], stripe[4]
+                local x, y = st.x - stripe[1], st.y - stripe[2]
+                local along = x * dx + y * dy
+                if math.abs(x * dy - y * dx) < 3 and math.abs(st.fx * dx + st.fy * dy) > 0.98 and
+                   along >= RAMP_STRIPE_START - 8 and along <= RAMP_STRIPE_END + 8 then
+                    has = true
+                    break
+                end
+            end
             for _, c in ipairs(painted) do
+                if has then break end
                 if st.x > c.minx - 15 and st.x < c.maxx + 15 and st.y > c.miny - 15 and st.y < c.maxy + 15 then
                     for k = 1, #c.xs do
                         if (c.xs[k] - st.x) ^ 2 + (c.ys[k] - st.y) ^ 2 < 225 then has = true; break end
                     end
                 end
-                if has then break end
             end
             -- gleiche Linie schon vorhanden (MARS auf einer Achse)?
             if not has then
@@ -1247,7 +1320,7 @@ function build_geo(apt)
                 add_chunks(G.tl_m, xs, ys)
                 made[#made + 1] = st
             end
-            geo_tick(#painted + 20)
+            geo_tick(#painted + #stripe_axes + 20)
         end
     end
 
@@ -3650,7 +3723,7 @@ function a350_load_font(fontdir)
     TF.data = nil -- native atlas uploader owns the same unmodified pixel data
 end
 
-function a350_load(file, offset, icao, fontdir, buildingsfile)
+function a350_load(file, offset, icao, fontdir, buildingsfile, ramp_stripes)
     a350_load_font(fontdir)
     run_job(function()
         local apt = assert(parse_airport_block{file=file, off=offset, icao=icao})
@@ -3666,7 +3739,7 @@ function a350_load(file, offset, icao, fontdir, buildingsfile)
         end
         if #apt.roads > 0 then apt.road_net = {nodes=apt.nodes, roads=apt.roads} end
         prepare_runway_ends(apt)
-        build_geo(apt)
+        build_geo(apt, ramp_stripes)
         S.apt = apt
         if buildingsfile and buildingsfile ~= '' then
             local f = io.open(buildingsfile, 'rb')

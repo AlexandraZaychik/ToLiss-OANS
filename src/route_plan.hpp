@@ -1,5 +1,6 @@
 #pragma once
 #include "core.hpp"
+#include "taxi_centerline.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -9,11 +10,20 @@
 #include <tuple>
 
 namespace oans {
+struct RouteMessage {
+    std::string english,chinese;
+    const std::string& text(bool use_chinese) const {return use_chinese?chinese:english;}
+};
 struct RoutePlan {
     std::vector<Vec2> points;
+    std::vector<Vec2> navigation_points;
     std::string error;
     double metres=0;
     std::string start_stand,end_stand;
+    std::string airport_icao,start_runway,first_taxiway;
+    std::string error_chinese;
+    bool follows_markings=false;
+    bool ends_at_runway=false;
     explicit operator bool() const {return error.empty()&&points.size()>1;}
 };
 inline std::string route_key(std::string s) {
@@ -30,37 +40,44 @@ inline std::vector<std::string> route_tokens(const std::string& input) {
     if(!token.empty())out.push_back(route_key(token));
     return out;
 }
-struct RouteInput {std::string icao,path,error;};
+struct RouteInput {std::string icao,path,error,error_chinese;};
 inline RouteInput parse_route_input(const std::string& input) {
     RouteInput out;out.path=input;
     const auto open=input.find('['),close=input.find(']');
     if(open==std::string::npos&&close==std::string::npos)return out;
     if(open==std::string::npos||close==std::string::npos||close<open||
        input.find('[',open+1)!=std::string::npos||input.find(']',close+1)!=std::string::npos) {
-        out.error="Use one airport tag: [ICAO].";return out;
+        out.error="Use one airport tag: [ICAO].";
+        out.error_chinese="请使用一个机场标记：[ICAO]。";return out;
     }
     out.icao=route_key(input.substr(open+1,close-open-1));
     if(out.icao.size()!=4||!std::all_of(out.icao.begin(),out.icao.end(),[](unsigned char c){return std::isalnum(c)!=0;})) {
-        out.error="Airport tag must contain a four-character ICAO.";return out;
+        out.error="Airport tag must contain a four-character ICAO.";
+        out.error_chinese="机场标记须包含四位 ICAO 代码。";return out;
     }
     out.path=input.substr(0,open)+" "+input.substr(close+1);
     return out;
 }
 // Search a layered directed graph: an edge must carry the current input name;
 // moving to the next name is allowed only at a shared apt.dat node.
-inline RoutePlan make_route_plan(const Airport& airport,const std::string& input) {
+inline constexpr double route_ppos_max_join_metres=150;
+inline RoutePlan make_route_plan(const Airport& airport,const std::string& input,std::optional<Vec2> position=std::nullopt) {
     RoutePlan result;const auto parsed=parse_route_input(input);auto tokens=route_tokens(parsed.path);
-    auto fail=[&](std::string why){result.error=std::move(why);return result;};
-    if(!parsed.error.empty())return fail(parsed.error);
-    if(!parsed.icao.empty()&&parsed.icao!=route_key(airport.icao))return fail("Airport tag does not match loaded airport: "+parsed.icao);
-    if(tokens.empty())return fail("Enter a stand / taxiway / RWxx route.");
-    if(tokens.size()>64)return fail("Too many route items (maximum 64).");
+    auto fail=[&](RouteMessage why){result.error=std::move(why.english);result.error_chinese=std::move(why.chinese);return result;};
+    if(!parsed.error.empty())return fail({parsed.error,parsed.error_chinese});
+    if(!parsed.icao.empty()&&parsed.icao!=route_key(airport.icao))
+        return fail({"Airport tag does not match loaded airport: "+parsed.icao,"机场标记与当前机场不符："+parsed.icao});
+    if(tokens.empty())return fail({"Enter a stand / taxiway / RWxx route.","请输入机位 / 滑行道 / RWxx 格式的路线。"});
+    if(tokens.size()>64)return fail({"Too many route items (maximum 64).","路线项目过多，最多 64 项。"});
+    const bool from_ppos=tokens.front()=="PPOS";
+    if(std::find(tokens.begin()+1,tokens.end(),"PPOS")!=tokens.end())
+        return fail({"PPOS can only be the first route item.","PPOS 只能用作路线起点。"});
     struct Endpoint {const Stand* stand=nullptr;const Runway* runway=nullptr;};
-    auto endpoint=[&](const std::string& token,Endpoint& ep)->std::string {
+    auto endpoint=[&](const std::string& token,Endpoint& ep)->RouteMessage {
         if(token.rfind("RW",0)==0) {
             const auto name=token.substr(token.rfind("RWY",0)==0?3:2);
             for(const auto& r:airport.runways)if(route_key(r.name)==name){ep.runway=&r;return {};}
-            return "Unknown runway: "+token;
+            return {"Unknown runway: "+token,"找不到跑道："+token};
         }
         // Prefer full/existing simplified matches. Only then try a substring.
         for(int pass=0;pass<2;++pass) {
@@ -69,7 +86,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
                 const auto name=route_key(s.name);
                 const bool match=pass==0?(name==token||route_key(stand_name(s.name))==token):name.find(token)!=std::string::npos;
                 if(!match)continue;
-                if(ep.stand)return "Ambiguous stand: "+token;
+                if(ep.stand)return {"Ambiguous stand: "+token,"匹配到多个机位："+token};
                 ep.stand=&s;
             }
             if(ep.stand)break;
@@ -77,21 +94,27 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         return {};
     };
     Endpoint start,end;
-    auto error=endpoint(tokens.front(),start);if(!error.empty())return fail(error);
-    if(tokens.size()>1){error=endpoint(tokens.back(),end);if(!error.empty())return fail(error);}
+    if(!from_ppos) {
+        auto error=endpoint(tokens.front(),start);if(!error.english.empty())return fail(std::move(error));
+    }
+    if(tokens.size()>1){auto error=endpoint(tokens.back(),end);if(!error.english.empty())return fail(std::move(error));}
     if(start.stand)result.start_stand=start.stand->name;
     if(end.stand)result.end_stand=end.stand->name;
-    if(start.stand||start.runway)tokens.erase(tokens.begin());
+    if(from_ppos||start.stand||start.runway)tokens.erase(tokens.begin());
     if((end.stand||end.runway)&&!tokens.empty())tokens.pop_back();
-    if(tokens.empty())return fail("Include at least one named taxiway.");
-    // A stand joins the nearest point on its specified taxiway, including the
+    if(tokens.empty())return fail({"Include at least one named taxiway.","请至少输入一条有名称的滑行道。"});
+    result.airport_icao=route_key(airport.icao);
+    if(start.runway)result.start_runway=route_key(start.runway->name);
+    result.first_taxiway=tokens.front();
+    if(from_ppos&&(!position||!std::isfinite(position->x)||!std::isfinite(position->y)))
+        return fail({"Current aircraft position is not available yet.","当前位置尚未可用，请稍后重试。"});
+    // Endpoints join the nearest point on the specified taxiway, including the
     // interior of an edge. Split that edge locally so routing still obeys its
     // connectivity and direction; never move the airport's actual nodes.
     auto nodes=airport.nodes;
     std::map<size_t,std::vector<std::pair<double,int>>> cuts;
     int virtual_node=-1;
-    auto stand_attachment=[&](const Endpoint& ep,const std::string& name)->std::optional<int> {
-        if(!ep.stand)return {};
+    auto attachment=[&](Vec2 point,const std::string& name,double max_distance)->std::optional<int> {
         double best=std::numeric_limits<double>::infinity(),best_t=0;
         std::optional<size_t> selected;
         for(size_t i=0;i<airport.edges.size();++i) {
@@ -101,11 +124,11 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
             if(a==airport.nodes.end()||b==airport.nodes.end())continue;
             const auto d=b->second-a->second;const double squared=dot(d,d);
             if(squared<1e-12)continue;
-            const double t=std::clamp(dot(ep.stand->pos-a->second,d)/squared,0.0,1.0);
-            const double distance=length(ep.stand->pos-(a->second+d*t));
+            const double t=std::clamp(dot(point-a->second,d)/squared,0.0,1.0);
+            const double distance=length(point-(a->second+d*t));
             if(distance<best){best=distance;best_t=t;selected=i;}
         }
-        if(!selected)return {};
+        if(!selected||best>max_distance)return {};
         const auto& edge=airport.edges[*selected];
         if(best_t<=1e-9)return edge.a;
         if(best_t>=1-1e-9)return edge.b;
@@ -116,8 +139,10 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         nodes[id]=nodes.at(edge.a)+(nodes.at(edge.b)-nodes.at(edge.a))*best_t;
         splits.push_back({best_t,id});return id;
     };
-    const auto start_attachment=stand_attachment(start,tokens.front());
-    const auto end_attachment=stand_attachment(end,tokens.back());
+    const double unrestricted=std::numeric_limits<double>::infinity();
+    const auto start_attachment=from_ppos?attachment(*position,tokens.front(),route_ppos_max_join_metres):
+        start.stand?attachment(start.stand->pos,tokens.front(),unrestricted):std::nullopt;
+    const auto end_attachment=end.stand?attachment(end.stand->pos,tokens.back(),unrestricted):std::nullopt;
     using Arc=std::pair<int,double>;
     std::vector<std::map<int,std::vector<Arc>>> graphs(tokens.size());
     for(size_t stage=0;stage<tokens.size();++stage) {
@@ -138,7 +163,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
                 if(!e.oneway)graph[to].push_back({from,metres});
             }
         }
-        if(graph.empty())return fail("Unknown taxiway: "+tokens[stage]);
+        if(graph.empty())return fail({"Unknown taxiway: "+tokens[stage],"找不到滑行道："+tokens[stage]});
     }
     auto endpoint_nodes=[&](const Endpoint& ep,const std::map<int,std::vector<Arc>>& graph,std::optional<int> attachment) {
         std::set<int> candidates;
@@ -155,8 +180,11 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         } else for(const auto& n:graph)candidates.insert(n.first);
         return candidates;
     };
-    auto starts=endpoint_nodes(start,graphs.front(),start_attachment),ends=endpoint_nodes(end,graphs.back(),end_attachment);
-    if(starts.empty()||ends.empty())return fail("Specified taxiway does not reach the runway.");
+    if(from_ppos&&!start_attachment)
+        return fail({"Current position is too far from taxiway "+tokens.front()+".","当前位置距离滑行道 "+tokens.front()+" 过远。"});
+    auto starts=from_ppos?std::set<int>{*start_attachment}:endpoint_nodes(start,graphs.front(),start_attachment);
+    const auto ends=endpoint_nodes(end,graphs.back(),end_attachment);
+    if(starts.empty()||ends.empty())return fail({"Specified taxiway does not reach the runway.","指定的滑行道未连接到跑道。"});
     // used flag prevents accepting a taxiway name without traversing any of it.
     using State=std::tuple<int,int,bool>;
     using Item=std::pair<double,State>;
@@ -176,19 +204,25 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         auto [stage,node,used]=state;
         if(stage==int(tokens.size())-1&&used&&ends.count(node)){goal=state;break;}
         for(auto arc:graphs[stage].at(node))relax(state,{stage,arc.first,true},item.first+arc.second);
-        if(used&&stage+1<int(tokens.size())&&graphs[stage+1].count(node))
+        // PPOS may already be at the junction with the next named taxiway.
+        if((used||(from_ppos&&stage==0&&node==*start_attachment))&&stage+1<int(tokens.size())&&graphs[stage+1].count(node))
             relax(state,{stage+1,node,false},item.first);
     }
-    if(!goal)return fail("No connected route in this order (check one-way links).");
+    if(!goal)return fail({"No connected route in this order (check one-way links).","按此顺序无法连通，请检查单向滑行道。"});
     for(State s=*goal;;s=previous.at(s)) {
         Vec2 p=nodes.at(std::get<1>(s));
         if(result.points.empty()||length(result.points.back()-p)>1e-6)result.points.push_back(p);
         if(!previous.count(s))break;
     }
     std::reverse(result.points.begin(),result.points.end());
-    if(start.stand&&length(result.points.front()-start.stand->pos)>1e-6)
-        result.points.insert(result.points.begin(),start.stand->pos);
+    const auto start_point=from_ppos?position:start.stand?std::optional<Vec2>{start.stand->pos}:std::nullopt;
+    if(start_point&&length(result.points.front()-*start_point)>1e-6)
+        result.points.insert(result.points.begin(),*start_point);
     if(end.stand&&length(result.points.back()-end.stand->pos)>1e-6)result.points.push_back(end.stand->pos);
+    result.navigation_points=result.points;
+    result.ends_at_runway=end.runway!=nullptr;
+    auto painted=match_taxi_centerline(airport,result.points,end.runway!=nullptr);
+    if(!painted.empty()){result.points=std::move(painted);result.follows_markings=true;}
     for(size_t i=1;i<result.points.size();++i)result.metres+=length(result.points[i]-result.points[i-1]);
     return result;
 }

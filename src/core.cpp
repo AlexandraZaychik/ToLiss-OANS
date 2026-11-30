@@ -281,6 +281,9 @@ Airport read_airport(std::istream& in) {
     auto segment=[&](Vec2 end,Vec2 incoming,bool end_curved) {
         // Include the wide line styles (10-14, 60-64) used by large airports.
         if(!have||!((style>=1&&style<=14)||(style>=51&&style<=64)||(style>=20&&style<=22)))return;
+        // WED encodes split handles as colocated curve and straight nodes.
+        // Their controls belong to the neighboring spans, not a loop here.
+        if(length(end-last)<.001&&(!curved||!end_curved))return;
         PaintedLine marking{style,{last}};
         if(curved||end_curved)for(int k=1;k<=12;++k) {
             double u=k/12.0,v=1-u;auto c1=curved?control:last,c2=end_curved?incoming:end;
@@ -294,10 +297,11 @@ Airport read_airport(std::istream& in) {
         if(code<111||code>116) {painted=false;have=false;continue;}
         if(!painted||t.size()<3)continue;
         bool bez=(code==112||code==114||code==116)&&t.size()>=5;
-        Vec2 p=point(t,1),incoming=bez?point(t,3):p;
+        // WED exports the outgoing handle; reflect it for the incoming side.
+        Vec2 p=point(t,1),outgoing=bez?point(t,3):p,incoming=p*2-outgoing;
         segment(p,incoming,bez);
         if(!have) {begin=p;begin_control=incoming;first_curved=bez;}
-        last=p;control=p*2-incoming;curved=bez;have=true;
+        last=p;control=outgoing;curved=bez;have=true;
         // The paint code belongs to the segment STARTING at this node.
         // Light strings (101+) are deliberately not interpreted as paint.
         style=(code==115||code==116)?0:static_cast<int>(num(t,bez?5:3));

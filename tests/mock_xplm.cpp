@@ -23,17 +23,19 @@
 #endif
 
 struct Data {std::string name;std::vector<double> values{0};int type=xplmType_Double;std::string bytes;};
-struct Win {XPLMCreateWindow_t params;};
+struct Win {XPLMCreateWindow_t params;std::string title;};
 struct Command {std::string name;XPLMCommandCallback_f handler=nullptr;void* data=nullptr;};
 std::map<std::string,Data> data;
 std::map<std::string,Command> commands;
 std::vector<Win*> windows;
 Win* focused=nullptr;
+std::string* window_text=nullptr;
 std::vector<std::pair<std::string,void*>> menu_items;
 XPLMMenuHandler_f menu_handler=nullptr;
 std::vector<XPLMMenuID> item_menus;
 std::vector<int> item_local_indices;
 std::vector<XPLMMenuCheck> item_checks;
+std::vector<bool> item_enabled;
 std::map<XPLMMenuID,int> menu_sizes;
 std::intptr_t next_menu=2;
 XPLMFlightLoop_f loop=nullptr;XPLMDrawCallback_f draw=nullptr;
@@ -42,6 +44,9 @@ int setter_count=0,command_handlers=0;float elapsed=0;
 bool fms_enabled=false;
 bool aircraft_provider_available=true;
 bool toliss_signatures_available=true;
+bool toliss_taxi_controls=false;
+bool park_release_enabled=true;
+int park_release_frames=-1;
 std::string aircraft_ui_name="Unbranded A320";
 std::string aircraft_icao="A20N";
 Data aircraft_identity{"toliss_airbus/pfdoutputs/general/fd_configuration"};
@@ -108,6 +113,11 @@ void fms_screen(const std::string& page) {
     for(auto& d:data)if(d.first.rfind("AirbusFBW/MCDU2",0)==0)d.second.type=xplmType_Data;
 }
 void fms_command(const std::string& name) {
+    if(park_release_enabled&&name=="toliss_airbus/park_brake_release")park_release_frames=2;
+    if(park_release_enabled&&name=="sim/flight_controls/park_brake_release") {
+        XPLMSetDataf(XPLMFindDataRef("sim/flightmodel/controls/parkbrake"),0);
+        XPLMSetDatai(XPLMFindDataRef("sim/cockpit2/controls/park_brake_valve"),0);
+    }
     if(!fms_enabled)return;
     if(name.rfind("sim/FMS2/",0)==0) {
         if(name=="sim/FMS2/fpln") {
@@ -144,6 +154,8 @@ __declspec(dllexport) void MockSetDisableCallback(void (*callback)()) {disable_c
 void XPLMDisablePlugin(XPLMPluginID) {if(disable_callback)disable_callback();}
 __declspec(dllexport) void MockAircraftProvider(int available) {aircraft_provider_available=toliss_signatures_available=available!=0;}
 __declspec(dllexport) void MockTolissSignatures(int available) {toliss_signatures_available=available!=0;}
+__declspec(dllexport) void MockTolissTaxiControls() {toliss_taxi_controls=true;}
+__declspec(dllexport) void MockInhibitParkingRelease() {park_release_enabled=false;}
 __declspec(dllexport) void MockAircraftUiName(const char* name) {aircraft_ui_name=name;}
 __declspec(dllexport) void MockAircraftIcao(const char* icao) {aircraft_icao=icao;}
 __declspec(dllexport) void MockTolissDataRefName(const char* name) {aircraft_identity.name=name;}
@@ -158,7 +170,12 @@ __declspec(dllexport) void MockSetData(const char* name,const char* value) {
 }
 __declspec(dllexport) double MockGet(const char* name,int i) {return data.at(name).values.at(i);}
 __declspec(dllexport) int MockSetters() {return setter_count;}
-__declspec(dllexport) void MockAdvance(float dt) {elapsed+=dt;if(loop)loop(dt,dt,1,nullptr);}
+__declspec(dllexport) void MockAdvance(float dt) {
+    elapsed+=dt;
+    if(park_release_frames>0&&--park_release_frames==0)
+        XPLMSetDatai(XPLMFindDataRef("AirbusFBW/ParkBrake"),0);
+    if(loop)loop(dt,dt,1,nullptr);
+}
 __declspec(dllexport) void MockClick(int x,int y) {if(!windows.empty()) {windows[0]->params.handleMouseClickFunc(windows[0],x,y,xplm_MouseDown,nullptr);windows[0]->params.handleMouseClickFunc(windows[0],x,y,xplm_MouseUp,nullptr);}}
 __declspec(dllexport) int MockPointer(int win,int action,int x,int y,int right) {
     auto* w=windows.at(win);auto cb=right?w->params.handleRightClickFunc:w->params.handleMouseClickFunc;
@@ -170,6 +187,17 @@ __declspec(dllexport) int MockCursor(int win,int x,int y) {auto* w=windows.at(wi
 __declspec(dllexport) void MockKey(int key) {if(focused)focused->params.handleKeyFunc(focused,static_cast<char>(key),xplm_DownFlag,0,nullptr,0);}
 __declspec(dllexport) void MockKeyFlags(int key,int flags,int vk) {if(focused)focused->params.handleKeyFunc(focused,static_cast<char>(key),static_cast<XPLMKeyFlags>(flags|xplm_DownFlag),static_cast<char>(vk),nullptr,0);}
 __declspec(dllexport) int MockFocus() {auto i=std::find(windows.begin(),windows.end(),focused);return i==windows.end()?-1:static_cast<int>(i-windows.begin());}
+__declspec(dllexport) const char* MockWindowTitle(int i) {return windows.at(i)->title.c_str();}
+__declspec(dllexport) int MockVisibleWindow(const char* title) {
+    for(size_t i=0;i<windows.size();++i)
+        if(windows[i]->params.visible&&windows[i]->title.rfind(title,0)==0)return static_cast<int>(i);
+    return -1;
+}
+__declspec(dllexport) const char* MockWindowText(int i) {
+    static std::string text;text.clear();window_text=&text;
+    auto* w=windows.at(i);w->params.drawWindowFunc(w,nullptr);
+    window_text=nullptr;return text.c_str();
+}
 __declspec(dllexport) void MockCommand(const char* name) {auto& c=commands.at(name);if(c.handler)c.handler(&c,xplm_CommandBegin,c.data);fms_command(name);}
 __declspec(dllexport) void MockInitFms() {fms_enabled=true;fms_screen("IDENT");}
 __declspec(dllexport) void MockFmsInit(int unit,const char* origin,const char* destination,const char* alternate) {fms_init_screen(unit,origin,destination,alternate);}
@@ -191,7 +219,8 @@ __declspec(dllexport) int MockResources() {return static_cast<int>(windows.size(
 __declspec(dllexport) int MockMenuItems() {return static_cast<int>(menu_items.size());}
 __declspec(dllexport) const char* MockMenuLabel(int i) {return menu_items.at(i).first.c_str();}
 __declspec(dllexport) int MockMenuChecked(int i) {return item_checks.at(i)==xplm_Menu_Checked;}
-__declspec(dllexport) void MockMenuClick(int i) {if(menu_handler)menu_handler(nullptr,menu_items.at(i).second);}
+__declspec(dllexport) void MockDispatchMenuItem(int i) {if(menu_handler)menu_handler(nullptr,menu_items.at(i).second);}
+__declspec(dllexport) void MockMenuClick(int i) {if(item_enabled.at(i))MockDispatchMenuItem(i);}
 __declspec(dllexport) void MockWindowRect(int i,int* l,int* t,int* r,int* b) {auto& w=windows.at(i)->params;*l=w.left;*t=w.top;*r=w.right;*b=w.bottom;}
 __declspec(dllexport) void MockHideWindow(int i) {windows.at(i)->params.visible=0;}
 
@@ -200,7 +229,26 @@ XPLMDataRef XPLMFindDataRef(const char* name) {
     if(!toliss_signatures_available&&std::string(name).rfind("toliss_airbus/",0)==0)return nullptr;
     auto it=data.find(name);if(it!=data.end())return &it->second;
     Data d;d.name=name;std::string n=name;
+    if(n=="AirbusFBW/ParkBrake"&&!toliss_taxi_controls)return nullptr;
+    if(n=="AirbusFBW/ParkBrake"||n=="AirbusFBW/TillerInputOverride"||n=="AirbusFBW/BrakePedalInputOverride"||
+       n=="sim/cockpit2/controls/park_brake_valve")d.type=xplmType_Int;
+    if(n=="sim/flightmodel/controls/parkbrake"||n=="AirbusFBW/TillerOvrdValue"||
+       n=="AirbusFBW/BrakePedalInputLeft"||n=="AirbusFBW/BrakePedalInputRight")d.type=xplmType_Float;
+    if(n=="AirbusFBW/throttle_input") {d.values.resize(5);d.type=xplmType_FloatArray;}
+    if(n=="sim/joystick/joy_mapped_axis_value") {d.values.resize(81);d.type=xplmType_FloatArray;}
+    if(n=="sim/joystick/joy_mapped_axis_avail") {d.values.resize(81);d.type=xplmType_IntArray;}
     if(n.find("on_ground")!=std::string::npos) {d.values.resize(3);d.type=xplmType_IntArray;}
+    if(n=="sim/operation/override/override_wheel_steer"||n=="sim/operation/override/override_toe_brakes"||
+       n=="sim/operation/override/override_throttles")d.type=xplmType_Int;
+    if(n=="sim/aircraft/overflow/acf_gear_steers"||n=="sim/flightmodel2/engines/engine_is_burning_fuel") {
+        d.values.resize(3);d.type=xplmType_IntArray;
+    }
+    if(n=="sim/flightmodel/engine/ENGN_thro_use"||n=="sim/flightmodel/engine/ENGN_thro"||n=="sim/flightmodel2/engines/N1_percent"||
+       n=="sim/flightmodel2/engines/thrust_reverser_deploy_ratio"||
+       n=="sim/aircraft/parts/acf_gear_znodef"||n.find("sim/flightmodel2/gear/tire_steer_")==0) {
+        d.values.resize(3);d.type=xplmType_FloatArray;
+    }
+    if(n=="sim/cockpit2/controls/left_brake_ratio"||n=="sim/cockpit2/controls/right_brake_ratio")d.type=xplmType_Float;
     if(n.find("throttle_ratio")!=std::string::npos) {d.values.resize(2);d.type=xplmType_FloatArray;}
     if(n.find("speedbrake1")!=std::string::npos) {d.values.resize(8);d.type=xplmType_FloatArray;}
     if(n.find("DUBrightness")!=std::string::npos) {d.values.assign(8,1);d.type=xplmType_FloatArray;}
@@ -282,8 +330,10 @@ void XPLMSetWindowGeometry(XPLMWindowID id,int l,int t,int r,int b) {auto& w=sta
 int XPLMGetWindowIsVisible(XPLMWindowID id) {return static_cast<Win*>(id)->params.visible;}
 void XPLMSetWindowIsVisible(XPLMWindowID id,int v) {static_cast<Win*>(id)->params.visible=v;}
 void XPLMSetWindowResizingLimits(XPLMWindowID,int,int,int,int) {}
-void XPLMSetWindowTitle(XPLMWindowID,const char*) {}
+void XPLMSetWindowTitle(XPLMWindowID id,const char* title) {static_cast<Win*>(id)->title=title;}
 void XPLMTakeKeyboardFocus(XPLMWindowID id) {auto* next=static_cast<Win*>(id);if(focused&&focused!=next)focused->params.handleKeyFunc(focused,0,0,0,nullptr,1);focused=next;}
+int XPLMHasKeyboardFocus(XPLMWindowID id) {return id==focused;}
+void XPLMBringWindowToFront(XPLMWindowID) {}
 #ifdef OANS_PREVIEW_GL
 void XPLMSetGraphicsState(int fog,int texture,int lighting,int alpha,int blend,int depth,int write) {
     auto set=[](GLenum cap,bool on){if(on)glEnable(cap);else glDisable(cap);};
@@ -297,7 +347,11 @@ void XPLMSetGraphicsState(int,int,int,int,int,int,int) {}
 void XPLMGenerateTextureNumbers(int* out,int count) {for(int i=0;i<count;++i)out[i]=i+1;}
 void XPLMBindTexture2d(int,int) {}
 #endif
-void XPLMDrawString(float*,int,int,const char*,int*,XPLMFontID) {}
+void XPLMDrawString(float*,int,int,const char* text,int*,XPLMFontID font) {
+    if(window_text&&(font==xplmFont_Proportional||std::all_of(text,text+std::strlen(text),[](unsigned char c){return c<128;}))) {
+        *window_text+=text;*window_text+='\n';
+    }
+}
 float XPLMMeasureString(XPLMFontID,const char*,int count) {return count*6.0f;}
 XPLMPluginID XPLMGetMyID() {return 42;}
 void XPLMGetVersions(int* xp,int* sdk,XPLMHostApplicationID* host) {*xp=120000;*sdk=400;*host=xplm_Host_XPlane;}
@@ -312,10 +366,13 @@ void XPLMSetMenuItemName(XPLMMenuID menu,int index,const char* label,int) {
 XPLMMenuID XPLMFindPluginsMenu() {return reinterpret_cast<void*>(1);}
 XPLMMenuID XPLMCreateMenu(const char*,XPLMMenuID,int,XPLMMenuHandler_f handler,void*) {menu_handler=handler;return reinterpret_cast<void*>(next_menu++);}
 void XPLMDestroyMenu(XPLMMenuID menu) {menu_sizes.erase(menu);
-    if(menu_sizes.empty()) {menu_handler=nullptr;menu_items.clear();item_menus.clear();item_local_indices.clear();item_checks.clear();next_menu=2;}}
+    if(menu_sizes.empty()) {menu_handler=nullptr;menu_items.clear();item_menus.clear();item_local_indices.clear();item_checks.clear();item_enabled.clear();next_menu=2;}}
 int XPLMAppendMenuItem(XPLMMenuID menu,const char* label,void* item,int) {if(menu==reinterpret_cast<void*>(1))return 0;
     const int index=menu_sizes[menu]++;
-    menu_items.emplace_back(label,item);item_menus.push_back(menu);item_local_indices.push_back(index);item_checks.push_back(xplm_Menu_NoCheck);return index;}
+    menu_items.emplace_back(label,item);item_menus.push_back(menu);item_local_indices.push_back(index);item_checks.push_back(xplm_Menu_NoCheck);item_enabled.push_back(true);return index;}
+void XPLMEnableMenuItem(XPLMMenuID menu,int index,int enabled) {
+    for(size_t i=0;i<menu_items.size();++i)if(item_menus[i]==menu&&item_local_indices[i]==index)item_enabled[i]=enabled!=0;
+}
 void XPLMRemoveMenuItem(XPLMMenuID,int) {}
 void XPLMCheckMenuItem(XPLMMenuID menu,int index,XPLMMenuCheck check) {
     for(size_t i=0;i<menu_items.size();++i)if(item_menus[i]==menu&&item_local_indices[i]==index)item_checks[i]=check;

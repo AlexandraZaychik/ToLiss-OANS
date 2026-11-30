@@ -85,7 +85,7 @@ function a350_load_font(fontdir)
     TF.data = nil -- native atlas uploader owns the same unmodified pixel data
 end
 
-function a350_load(file, offset, icao, fontdir, buildingsfile)
+function a350_load(file, offset, icao, fontdir, buildingsfile, ramp_stripes)
     a350_load_font(fontdir)
     run_job(function()
         local apt = assert(parse_airport_block{file=file, off=offset, icao=icao})
@@ -101,7 +101,7 @@ function a350_load(file, offset, icao, fontdir, buildingsfile)
         end
         if #apt.roads > 0 then apt.road_net = {nodes=apt.nodes, roads=apt.roads} end
         prepare_runway_ends(apt)
-        build_geo(apt)
+        build_geo(apt, ramp_stripes)
         S.apt = apt
         if buildingsfile and buildingsfile ~= '' then
             local f = io.open(buildingsfile, 'rb')

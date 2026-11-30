@@ -17,15 +17,26 @@ int main(int argc,char** argv){
  try{
   mock=LoadLibraryExW(std::filesystem::u8path(argv[1]).c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);verify(mock!=nullptr,"load mock SDK");
   auto configure=function<void(*)(const char*,const char*,const char*)>(mock,"MockConfigure");configure(argv[2],argv[3],argv[4]);
+  const bool toliss_taxi=mode=="auto-taxi-toliss";
+  if(toliss_taxi||mode=="btv")function<void(*)()>(mock,"MockTolissTaxiControls")();
   function<void(*)()>(mock,"MockInitFms")();
   auto set=function<void(*)(const char*,int,double)>(mock,"MockSet");
   auto advance=function<void(*)(float)>(mock,"MockAdvance");
   auto get=function<double(*)(const char*,int)>(mock,"MockGet");
   auto cmd=function<void(*)(const char*)>(mock,"MockCommand");
   auto focus=function<int(*)()>(mock,"MockFocus");auto key=function<void(*)(int)>(mock,"MockKey");
+  const auto visible_window=function<int(*)(const char*)>(mock,"MockVisibleWindow");
+  const auto geometry=function<void(*)(int,int*,int*,int*,int*)>(mock,"MockWindowRect");
+  const auto pointer=function<int(*)(int,int,int,int,int)>(mock,"MockPointer");
+  const auto click_at=[&](int window,int x,int y,int right=0) {
+   int l,t,r,b;geometry(window,&l,&t,&r,&b);
+   pointer(window,1,l+x,b+y,right);
+   pointer(window,3,l+x,b+y,right);
+  };
   auto resources=function<int(*)()>(mock,"MockResources");auto writes=function<int(*)()>(mock,"MockSetters");
   auto observers=function<int(*)(const char*)>(mock,"MockCommandObservers");
   auto menu_click=function<void(*)(int)>(mock,"MockMenuClick");auto menu_checked=function<int(*)(int)>(mock,"MockMenuChecked");
+  const auto dispatch_menu_item=function<void(*)(int)>(mock,"MockDispatchMenuItem");
   auto menu=[&](const char* id){for(size_t i=0;i<std::size(oans::menu_layout);++i)if(std::string(oans::menu_layout[i].id)==id)return int(i);throw std::runtime_error("missing menu ID");};
   const auto package=std::filesystem::u8path(argv[2]).parent_path().parent_path();
   auto read=[](const auto& path){std::ifstream f(path);std::ostringstream out;out<<f.rdbuf();return out.str();};
@@ -195,12 +206,53 @@ int main(int argc,char** argv){
     }
    }
    set_language(1);config_language("language=auto\n");
+   verify(std::string(label(menu("extra_features")))=="Extra Features","extra features menu uses English label");
+   verify(std::string(oans::menu_layout[menu("route_plan")].parent)=="extra_features"&&
+          std::string(oans::menu_layout[menu("btv")].parent)=="extra_features","route planner and BTV are under extra features");
+   const auto window_title=function<const char*(*)(int)>(mock,"MockWindowTitle");
+   menu_click(menu("btv"));
+   verify(visible_window("ToLiss OANS - BTV")==-1,"disabled BTV menu item does not open the window");
+   dispatch_menu_item(menu("btv"));
+   const int btv_window=visible_window("ToLiss OANS - BTV");
+   verify(btv_window>=0&&focus()==-1,"BTV opens without taking keyboard focus");
+   key('X');
+   click_at(btv_window,200,190);
+   verify(focus()==btv_window,"clicking a BTV field takes keyboard focus");
+   click_at(btv_window,30,30);
+   verify(focus()==-1,"BTV validation errors do not refocus the input");
+   click_at(btv_window,200,190);
+   click_at(btv_window,200,190,1);
+   verify(focus()==-1,"right click releases BTV focus");
+   menu_click(menu("route_plan"));
+   const int route_window=visible_window("ToLiss OANS - Route Plan");
+   verify(route_window>=0&&focus()==-1,"route planner opens without taking keyboard focus");
+   const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
+   verify(std::string(window_title(route_window)).find("Route Plan")!=std::string::npos,"route title follows English simulator language");
+   click_at(route_window,35,160);
+   verify(focus()==route_window,"clicking the route field takes keyboard focus");
+   click_at(btv_window,35,70);
+   verify(focus()==-1,"clicking the other window's background blurs the route field");
+   click_at(route_window,35,160);
+   click_at(route_window,35,70);
+   verify(focus()==-1,"clicking route window background blurs its field");
+   click_at(route_window,35,160);
+   key('[');key(13);
+   verify(std::string(window_text(route_window)).find("Use one airport tag: [ICAO].")!=std::string::npos,"English input error is drawn");
    menu_click(menu("language_chinese"));
+   verify(std::string(label(menu("extra_features")))=="额外功能"&&std::string(label(menu("btv")))=="BTV","extra features and BTV labels survive language switch");
+   verify(std::string(window_title(route_window)).find("滑行路线规划")!=std::string::npos,"open route title switches immediately");
+   const std::string chinese_route=window_text(route_window);
+   for(const auto* caption:{"应用到 ND","清除路线","关闭","请使用一个机场标记：[ICAO]。","分隔符","示例"})
+    verify(chinese_route.find(caption)!=std::string::npos,std::string("route window draws Chinese caption: ")+caption);
    verify(read(package/"config.ini").find("language=chinese")!=std::string::npos,"Chinese choice persisted");
    verify(std::string(label(menu("settings")))=="设置"&&menu_checked(menu("language_chinese"))&&!menu_checked(menu("language_english")),"Chinese choice updates submenu labels and checks immediately");
    cmd("toliss_oans/reload");
    verify(std::string(label(menu("settings")))=="设置"&&menu_checked(menu("language_chinese")),"Chinese choice survives reload over English simulator");
    set_language(10);menu_click(menu("language_english"));cmd("toliss_oans/reload");
+   verify(std::string(window_title(route_window)).find("Route Plan")!=std::string::npos&&
+    std::string(window_text(route_window)).find("Use one airport tag: [ICAO].")!=std::string::npos,"open route and existing error switch back to English");
+   click_at(route_window,50,160);key(8);key(27);
+   click_at(btv_window,370,30);
    verify(std::string(label(menu("settings")))=="Setting"&&menu_checked(menu("language_english"))&&!menu_checked(menu("language_chinese")),"English overrides Chinese simulator and survives reload");
    verify(read(package/"config.ini").find("language=english")!=std::string::npos,"English choice persisted");
    verify(std::string(label(menu("language_english")))=="English"&&std::string(label(menu("language_chinese")))=="中文","language choice names remain recognizable");
@@ -216,6 +268,263 @@ int main(int argc,char** argv){
   set("AirbusFBW/TimeToAlign",0,0);set("AirbusFBW/CaptMAPAvail",0,1);set("AirbusFBW/CoMAPAvail",0,1);
   set("sim/flightmodel/position/latitude",0,30);set("sim/flightmodel/position/longitude",0,120.012);cmd("toliss_oans/nearest");wait(100);
   verify(report().find("airport=ZTEST ")!=std::string::npos,"confirmed position loads fixture airport");
+  if(mode=="btv") {
+   scenario("native/btv/touchdown-and-brake-handoff");
+   const auto text=function<const char*(*)(int)>(mock,"MockWindowText");
+   const char* ground="sim/flightmodel2/gear/on_ground";
+   const char* speed_ref="sim/flightmodel/position/groundspeed";
+   const char* spoilers="sim/flightmodel2/wing/speedbrake1_deg";
+   const char* brake_override="AirbusFBW/BrakePedalInputOverride";
+   const char* left_brake="AirbusFBW/BrakePedalInputLeft";
+   const char* right_brake="AirbusFBW/BrakePedalInputRight";
+   const char* latitude="sim/flightmodel/position/latitude";
+   set(latitude,0,31.002);set("sim/flightmodel/position/longitude",0,120);
+   cmd("toliss_oans/nearest");wait(100);
+   verify(report().find("airport=ZALT ")!=std::string::npos,"BTV fixture airport loaded");
+   set("sim/time/sim_speed",0,1);set("sim/flightmodel/position/true_psi",0,0);
+   set("AirbusFBW/ParkBrake",0,0);set(speed_ref,0,48);
+   dispatch_menu_item(menu("btv"));const int panel=visible_window("ToLiss OANS - BTV");verify(panel>=0,"BTV opens when its handler is invoked for the test");
+   click_at(panel,200,190);
+   for(char c:std::string("ZALT\t18\tA1"))key(c);
+   int l,t,r,b;geometry(panel,&l,&t,&r,&b);
+   const auto arm=[&]{pointer(panel,1,l+60,b+30,0);};
+   auto has_text=[&](const char* message){return std::string(text(panel)).find(message)!=std::string::npos;};
+   const auto wait_for_btv_arm=[&] {
+    for(int frame=0;frame<100&&!has_text("10 kt at 60 m");++frame)wait(1);
+    verify(has_text("10 kt at 60 m"),std::string("BTV is armed: ")+text(panel));
+   };
+   const auto has_brakes=[&] {return get(brake_override,0)==1&&get(left_brake,0)>0&&get(right_brake,0)==get(left_brake,0);};
+   const auto released=[&] {return get(brake_override,0)==0&&get(left_brake,0)==0&&get(right_brake,0)==0;};
+   set(ground,0,1);arm();verify(has_text("in the air")&&released(),std::string("BTV cannot arm on ground: ")+text(panel));
+   set(ground,0,0);set("AirbusFBW/AutoBrkLo",0,1);arm();
+   verify(has_text("autobrake OFF")&&released(),"native autobrake blocks BTV");
+   set("AirbusFBW/AutoBrkLo",0,0);arm();verify(has_text("10 kt at 60 m")&&released(),"valid BTV arm stays hands-off in flight");
+   set("AirbusFBW/CaptMAPAvail",0,0);set("AirbusFBW/CoMAPAvail",0,0);advance(.025f);
+   verify(has_text("Waiting for aircraft position")&&released(),"airborne position loss preserves BTV arm without using brakes");
+   set("AirbusFBW/CaptMAPAvail",0,1);advance(.025f);
+   verify(has_text("10 kt at 60 m")&&released(),"BTV resumes after airborne position recovers");
+   set(latitude,0,31.007);
+   set("sim/flightmodel/position/true_psi",0,180);set(ground,1,1);advance(.025f);
+   verify(has_text("Check runway and touchdown")&&released(),"opposite-direction touchdown cannot acquire brakes");
+   set(ground,1,0);set("sim/flightmodel/position/true_psi",0,0);arm();
+   wait_for_btv_arm();
+   set("AirbusFBW/CaptMAPAvail",0,0);set(ground,1,1);advance(.025f);
+   verify(has_text("Aircraft position unavailable")&&released(),std::string("position loss at touchdown releases BTV: ")+text(panel));
+   set("AirbusFBW/CaptMAPAvail",0,1);set("AirbusFBW/CoMAPAvail",0,1);
+   set(ground,1,0);set("sim/flightmodel/position/true_psi",0,0);arm();
+   wait_for_btv_arm();
+   set(ground,1,1);set(ground,2,1);wait(9);verify(released(),"main-gear touchdown alone cannot brake");
+   set(ground,0,1);wait(2);verify(released(),"nose-gear touchdown without spoilers cannot brake");
+   set(spoilers,0,45);wait(2);verify(has_brakes(),"rollout acquires and writes symmetric ToLiss brakes");
+   cmd("sim/flight_controls/brakes_regular");verify(released()&&has_text("Manual braking"),"manual brake command releases override");
+
+   scenario("native/btv/exit-speed-with-brake-lag");
+   for(int gear=0;gear<3;++gear)set(ground,gear,0);
+   set(latitude,0,31.002);arm();verify(has_text("10 kt at 60 m"),"BTV can rearm on approach");
+   for(int gear=0;gear<3;++gear)set(ground,gear,1);
+   constexpr double metres_per_degree=111194.9266,dt=.025;
+   const double target=.010*metres_per_degree-60;
+   double station=.002*metres_per_degree,speed=48,applied=0;
+   for(int frame=0;frame<3200&&!has_text("BTV complete")&&!has_text("target missed");++frame) {
+    set(latitude,0,31+station/metres_per_degree);set(speed_ref,0,speed);
+    set("AirbusFBW/TotLeftBrake",0,applied);set("AirbusFBW/TotRightBrake",0,applied);
+    advance(dt);
+    applied+=dt/(.22+dt)*(get(left_brake,0)-applied);
+    speed-=dt*(.23+4.8*applied);station+=dt*speed;
+   }
+   verify(has_text("BTV complete")&&released()&&station<=target+1&&speed<=10*.514444444444,
+          std::string("BTV reached 10 kt by the 60 m point and released. Station ")+
+          std::to_string(station)+", m/s "+std::to_string(speed)+"; "+text(panel));
+
+   scenario("native/btv/painted-taxi-handoff");
+   const char* steering_override="AirbusFBW/TillerInputOverride";
+   set("sim/aircraft/overflow/acf_gear_steers",0,1);set("sim/aircraft/parts/acf_gear_znodef",0,-7);
+   set("sim/aircraft/parts/acf_gear_znodef",1,8);set("sim/aircraft/parts/acf_gear_znodef",2,8);
+   set("sim/aircraft/engine/acf_num_engines",0,2);
+   for(int i:{0,1}) {
+    set("sim/flightmodel2/engines/engine_is_burning_fuel",i,1);
+    set("sim/flightmodel2/engines/N1_percent",i,25);
+   }
+   set("sim/flightmodel/position/psi",0,0);set(steering_override,0,0);
+   auto enter_route=[&](const std::string& query) {
+    menu_click(menu("route_plan"));const int route=visible_window("ToLiss OANS - Route Plan");
+    verify(route>=0,"route planner opens for handoff");
+    click_at(route,35,160);
+    function<void(*)(int,int,int)>(mock,"MockKeyFlags")('a',4,0x41);
+    for(char c:query)key(c);
+    verify(std::string(text(route)).find("ACTIVE ZALT")==std::string::npos,"handoff route text remains unapplied");
+    dispatch_menu_item(menu("btv"));
+   };
+   const auto arm_taxi=[&]{pointer(panel,1,l+230,b+30,0);};
+   auto in_air=[&] {
+    for(int gear=0;gear<3;++gear)set(ground,gear,0);
+    set(speed_ref,0,48);
+   };
+   auto arm_btv=[&] {arm();verify(has_text("10 kt at 60 m"),"BTV armed again");};
+   auto land_at_target=[&](bool reverse=false) {
+    set(latitude,0,31+target/metres_per_degree);set(speed_ref,0,9.9*.514444444444);
+    set("sim/flightmodel2/engines/thrust_reverser_deploy_ratio",0,reverse?.5:0);
+    for(int gear=0;gear<3;++gear)set(ground,gear,1);
+    advance(.025f);
+   };
+   in_air();enter_route("RW36-A1");arm_btv();arm_taxi();
+   verify(has_text("matching the airport, runway and exit"),"reciprocal runway draft cannot arm taxi");
+   land_at_target();
+   verify(released()&&get(steering_override,0)==0,"reciprocal runway never chains to taxi");
+   in_air();enter_route("RW18-A1");arm_btv();land_at_target();
+   verify(released()&&get(steering_override,0)==0&&has_text("BTV complete"),"BTV alone never hands over despite a matching draft");
+   in_air();arm_taxi();verify(has_text("Disarm Auto Taxi"),"matching draft can arm taxi first");land_at_target();
+   verify(released()&&get(steering_override,0)==0&&!has_text("Disarm Auto Taxi"),"taxi alone never takes over and expires on landing");
+   const char* reverse_ratio="sim/flightmodel2/engines/thrust_reverser_deploy_ratio";
+   const char* thrust_lever="sim/flightmodel/engine/ENGN_thro";
+   in_air();arm_taxi();arm_btv();land_at_target(true);
+   wait(25);
+   verify(released()&&get(steering_override,0)==0&&has_text("Waiting for handoff"),"reverse prevents handoff while deployed");
+   set(reverse_ratio,0,0);
+   set(thrust_lever,0,.20);set(thrust_lever,1,.36);wait(25);
+   verify(released()&&get(steering_override,0)==0,"either lever above 35 percent prevents handoff");
+   set(thrust_lever,1,.35);wait(20);
+   verify(released()&&get(steering_override,0)==0,"first clear sample does not count preceding time");
+   wait(1);verify(get(steering_override,0)==1&&has_text("Auto taxi engaged"),"two seconds with reverse stowed and both levers at or below 35 percent permit handoff");
+   wait(2);verify(get(steering_override,0)==1,"non-idle levers within the handoff limit do not immediately cancel taxi");
+   set(thrust_lever,0,0);set(thrust_lever,1,0);advance(.025f);
+   verify(get(steering_override,0)==1,"returning the levers to idle preserves taxi");
+   set(thrust_lever,0,.10);advance(.025f);
+   verify(released()&&get(steering_override,0)==0,"advancing a lever from idle returns taxi control to the pilot");
+   set(thrust_lever,0,0);
+
+   in_air();arm_taxi();arm_btv();land_at_target(true);wait(82);
+   set(reverse_ratio,0,0);wait(25);
+   verify(released()&&get(steering_override,0)==0&&has_text("handoff timed out"),"the stable interval must finish inside ten seconds");
+   for(int axis:{3,37}) {
+    in_air();arm_btv();arm_taxi();
+    set("sim/joystick/joy_mapped_axis_avail",axis,1);
+    set("sim/joystick/joy_mapped_axis_value",axis,-.20);
+    land_at_target();wait(25);
+    verify(released()&&get(steering_override,0)==0&&has_text("Waiting for handoff"),
+           "a held rudder or tiller axis keeps the pilot in control");
+    set("sim/joystick/joy_mapped_axis_value",axis,0);wait(12);
+    set("sim/joystick/joy_mapped_axis_value",axis,.2);wait(1);
+    set("sim/joystick/joy_mapped_axis_value",axis,0);wait(20);
+    verify(released()&&get(steering_override,0)==0,"steering interrupts and resets the two-second interval");
+    wait(1);verify(get(steering_override,0)==1,"two seconds after the last steering input permit handoff");
+    cmd("sim/flight_controls/brakes_regular");
+   }
+   in_air();arm_btv();arm_taxi();enter_route("[ZALT] RW18-A1");
+   verify(!has_text("Disarm Auto Taxi"),"editing the unapplied route revokes taxi consent");
+   arm_taxi();verify(has_text("Disarm Auto Taxi"),"modified matching draft can rearm taxi");
+   land_at_target();wait(21);
+   verify(get(brake_override,0)==1&&get(steering_override,0)==1&&has_text("Auto taxi engaged"),
+          std::string("matching BTV transfers to rolling auto taxi: ")+text(panel));
+   set("ckpt/tillerComm",0,.15);advance(.025f);
+   verify(released()&&get(steering_override,0)==0,"cockpit tiller immediately returns control to the pilot");
+   set("ckpt/tillerComm",0,0);advance(.025f);
+   verify(get(steering_override,0)==0,"centering the cockpit tiller does not restart auto taxi");
+   in_air();arm_btv();arm_taxi();land_at_target();wait(21);
+   verify(get(steering_override,0)==1,"a new handoff can be armed after steering takeover");
+   cmd("sim/flight_controls/brakes_regular");
+   verify(released()&&get(steering_override,0)==0,"manual braking disengages after handoff as well");
+   stop();stop=nullptr;verify(resources()==0,"BTV test releases resources");
+   FreeLibrary(plugin);plugin=nullptr;FreeLibrary(mock);mock=nullptr;return 0;
+  }
+  if(mode=="auto-taxi"||toliss_taxi) {
+   const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
+   set("sim/flightmodel2/gear/on_ground",0,1);set("sim/flightmodel2/gear/on_ground",1,1);
+   set("sim/aircraft/overflow/acf_gear_steers",0,1);set("sim/aircraft/parts/acf_gear_znodef",0,-7);
+   set("sim/aircraft/parts/acf_gear_znodef",1,8);set("sim/aircraft/gear/acf_nw_steerdeg1",0,60);
+   set("sim/aircraft/engine/acf_num_engines",0,2);set("sim/flightmodel2/engines/engine_is_burning_fuel",0,1);
+   set("sim/flightmodel2/engines/engine_is_burning_fuel",1,1);
+   const char* n1="sim/flightmodel2/engines/N1_percent";
+   set(n1,0,20);set(n1,1,35);
+   set("sim/time/sim_speed",0,1);set("sim/flightmodel/position/groundspeed",0,0);
+   set("sim/flightmodel/position/latitude",0,30.0007);set("sim/flightmodel/position/longitude",0,120.02015);
+   set("sim/flightmodel/position/psi",0,190);
+   menu_click(menu("route_plan"));const int route_window=visible_window("ToLiss OANS - Route Plan");
+   verify(route_window>=0,"auto taxi controls are in the route window");
+   click_at(route_window,35,160);
+   for(char c:std::string("PPOS-A1-RW09"))key(c);
+   verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"fixture taxi route is only typed");
+   int l,t,r,b;geometry(route_window,&l,&t,&r,&b);
+   const auto toggle=[&]{pointer(route_window,1,l+380,b+100,0);};
+   const char* brake_override=toliss_taxi?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes";
+   const char* steer_override=toliss_taxi?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer";
+   const char* thrust_override="sim/operation/override/override_throttles";
+   const char* brake=toliss_taxi?"AirbusFBW/BrakePedalInputLeft":"sim/cockpit2/controls/left_brake_ratio";
+   const char* thrust=toliss_taxi?"AirbusFBW/throttle_input":"sim/flightmodel/engine/ENGN_thro_use";
+   const char* park=toliss_taxi?"AirbusFBW/ParkBrake":"sim/flightmodel/controls/parkbrake";
+   const char* stock_steer="sim/operation/override/override_wheel_steer";
+   const double stock_override=toliss_taxi?1:0;
+   set(thrust_override,0,stock_override);set(stock_steer,0,stock_override);
+   set(brake_override,0,0);set(park,0,1);
+   const auto own=[&](bool engaged) {
+    return get(brake_override,0)==engaged&&get(steer_override,0)==engaged&&
+        get(thrust_override,0)==(toliss_taxi?1:engaged)&&get(stock_steer,0)==(toliss_taxi?1:engaged);
+   };
+   toggle();verify(get(brake_override,0)==0&&get(park,0)==1&&
+    std::string(window_text(route_window)).find("below 35%")!=std::string::npos,"high N1 leaves parking brake set");
+   set(n1,1,22);
+   set("sim/joystick/joy_mapped_axis_avail",6,1);set("sim/joystick/joy_mapped_axis_value",6,.5);
+   toggle();verify(get(brake_override,0)==0&&get(park,0)==1,"held toe brake also prevents parking release");
+   set("sim/joystick/joy_mapped_axis_value",6,0);
+   set("sim/joystick/joy_mapped_axis_avail",37,1);set("sim/joystick/joy_mapped_axis_value",37,.2);
+   toggle();verify(own(false)&&get(park,0)==1,"held tiller prevents manual auto taxi start and parking release");
+   set("sim/joystick/joy_mapped_axis_value",37,.03);
+   toggle();verify(own(true)&&get(brake,0)==1&&get(thrust,0)==0,
+    std::string("auto taxi owns controls only after activation; window text: ")+window_text(route_window));
+   advance(.025f);
+   verify(get(park,0)==toliss_taxi&&get(brake,0)==1&&get(thrust,0)==0,"parking release keeps pedal hold and idle thrust");
+   if(toliss_taxi)advance(.025f);
+   advance(.025f);verify(get(park,0)==0&&get(thrust,0)>0&&get(brake,0)==0,"active auto taxi writes thrust after parking release");
+   verify(std::string(window_text(route_window)).find("Joining taxiway")!=std::string::npos,"off-centre PPOS begins with low-speed forward capture");
+   verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"taxi does not put the route on the ND");
+   click_at(route_window,35,100);
+   verify(focus()==-1,"applying a route with the button leaves the input unfocused");
+   verify(own(true)&&std::string(window_text(route_window)).find("ACTIVE ZTEST")!=std::string::npos,
+          "applying to the ND during taxi leaves execution active");
+   toggle();advance(.025f);verify(get(brake,0)==1&&std::string(window_text(route_window)).find("Release brakes")!=std::string::npos,"stop holds the brakes");
+   toggle();verify(get(brake,0)==0&&own(false),"release hands controls back");
+   const auto type_route=[&](const std::string& draft) {
+    click_at(route_window,35,160);
+    function<void(*)(int,int,int)>(mock,"MockKeyFlags")('a',4,0x41);
+    for(char c:draft)key(c);
+   };
+   type_route("PPOS-NOSUCHTAXIWAY-RW09");toggle();
+   verify(own(false)&&std::string(window_text(route_window)).find("ACTIVE ZTEST")!=std::string::npos,
+          "an invalid draft cannot start the earlier ND route");
+   type_route("PPOS-A1-RW09");
+   toggle();verify(get(brake_override,0)==1,"auto taxi can be rearmed");
+   set(n1,1,34);advance(.025f);
+   verify(get(thrust,0)==0&&own(true),"N1 governor cuts thrust before reaching 35 percent");
+   set(n1,1,35);advance(.025f);
+   verify(get(brake,0)==1&&std::string(window_text(route_window)).find("N1 reached 35%")!=std::string::npos,"N1 limit triggers braking and hold");
+   toggle();set(n1,1,22);toggle();advance(.025f);
+   verify(get(thrust,0)>0,"parking brake test starts while automatic thrust is active");
+   set(park,0,1);advance(.025f);
+   verify(get(park,0)==1&&own(false)&&get(thrust,0)==0&&
+    std::string(window_text(route_window)).find("Parking brake set. Auto taxi off.")!=std::string::npos,"parking brake turns auto taxi off without altering parking brake");
+   set(park,0,0);advance(.025f);verify(own(false),"releasing parking brake does not restart auto taxi");
+   toggle();advance(.025f);set("sim/joystick/joy_mapped_axis_value",6,.5);advance(.025f);
+   verify(own(false)&&get(thrust,0)==0&&std::string(window_text(route_window)).find("Manual braking")!=std::string::npos,
+    "mapped toe brake disengages auto taxi");
+   set("sim/joystick/joy_mapped_axis_value",6,0);advance(.025f);
+   verify(own(false),"releasing the toe brake does not restart auto taxi");
+   toggle();advance(.025f);cmd("sim/flight_controls/brakes_regular");
+   verify(own(false)&&get(thrust,0)==0,"brake key disengages before the pilot command executes");
+   toggle();advance(.025f);cmd("sim/flight_controls/rudder_lft");
+   verify(own(false)&&get(thrust,0)==0,"rudder key disengages before the pilot command executes");
+   function<void(*)()>(mock,"MockInhibitParkingRelease")();
+   set(park,0,1);toggle();verify(own(true)&&get(brake,0)==1,"failed release starts with the brakes held");
+   for(int i=0;i<17;++i) {
+    advance(.1f);verify(get(thrust,0)==0,"no throttle while parking release is pending");
+   }
+   verify(own(false)&&get(park,0)==1&&std::string(window_text(route_window)).find("did not release")!=std::string::npos,
+    "failed parking release returns control with the parking brake still set");
+   set(park,0,0);
+   toggle();verify(get(brake_override,0)==1,"manual activation remains available");
+   disable();verify(own(false),"disable releases auto taxi overrides");
+   stop();stop=nullptr;verify(resources()==0,"auto taxi test releases resources");
+   FreeLibrary(plugin);plugin=nullptr;FreeLibrary(mock);mock=nullptr;return 0;
+  }
   const auto expected=mode=="reuse"?"Building source: reused DSF cache":mode=="osm"?"Building fallback: reused cached OSM data":"Building source: extracted runtime scenery DSF:";
   verify(read(package/"diagnostics.log").find(expected)!=std::string::npos,"actual worker selects expected building source");
   if(!mode.empty()){
@@ -400,7 +709,11 @@ int main(int argc,char** argv){
   const auto unsupported=std::filesystem::u8path(argv[3])/"pruned-unsupported.acf";{std::ofstream f(unsupported);f<<"P acf/_studio Other Vendor\nP acf/_ICAO A20N\n";}
   configure(argv[2],argv[3],unsupported.u8string().c_str());icao("A20N");provider(0);message(0,106,nullptr);message(0,102,nullptr);wait(60);
   verify(report().find("AIRCRAFT_BACKEND id=NONE")!=std::string::npos&&report().find("FMS source=NONE")!=std::string::npos&&observers("laminar/B738/button/fmc")==0,"unsupported vendor drops stale source and key observers");
-  cmd("toliss_oans/route_plan");disable();verify(focus()==-1,"disable releases keyboard focus");cmd("toliss_oans/capt_airport");verify(focus()==-1,"disabled command cannot reacquire focus");
+  cmd("toliss_oans/route_plan");
+  const int route=visible_window("ToLiss OANS - Route Plan");
+  verify(route>=0,"route planner opens before disable");
+  click_at(route,35,160);verify(focus()==route,"route input focused before disable");
+  disable();verify(focus()==-1,"disable releases keyboard focus");cmd("toliss_oans/capt_airport");verify(focus()==-1,"disabled command cannot reacquire focus");
   stop();stop=nullptr;verify(resources()==0,"stop unregisters windows, commands, observers, worker callbacks");
   FreeLibrary(plugin);plugin=nullptr;FreeLibrary(mock);mock=nullptr;return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<" WindowsError="<<GetLastError()<<'\n';if(stop)stop();if(plugin)FreeLibrary(plugin);if(mock)FreeLibrary(mock);return 1;}

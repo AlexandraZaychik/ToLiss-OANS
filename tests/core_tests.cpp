@@ -1,5 +1,8 @@
 #include "core.hpp"
 #include "route_plan.hpp"
+#include "auto_taxi.hpp"
+#include "btv_taxi_handoff.hpp"
+#include "taxi_capture.hpp"
 #include "plan_airport.hpp"
 #include "test_support.hpp"
 #include <fstream>
@@ -69,6 +72,172 @@ int main(){try{
     Airport p;p.nodes={{1,{0,0}},{2,{100,0}},{3,{200,100}}};p.edges={{1,2,false,false,"C"},{2,3,false,true,"T1"}};p.stands={{{170,30},0,"25"}};
     r=make_route_plan(p,"C T1 25");verify(bool(r)&&length(r.points[r.points.size()-2]-Vec2{150,50})<1e-9,"stand joins interior edge at perpendicular projection");
     verify(!make_route_plan(p,"25 T1 C")&&p.nodes.size()==3&&p.edges.size()==2,"reverse partial one-way is rejected without mutating geometry");
+
+    scenario("route/current-position-start");
+    r=make_route_plan(route,"[ZTST] ppos-L1-A-A1-RW02L",Vec2{60,8});
+    verify(bool(r)&&r.start_stand.empty()&&length(r.points.front()-Vec2{60,8})<1e-9&&
+        length(r.points[1]-Vec2{60,0})<1e-9&&std::abs(r.metres-248)<1e-6,"PPOS starts at ownship and joins the first taxiway");
+    r=make_route_plan(route,"PPOS-L1-A-A1-RW02L",Vec2{100,0});
+    verify(bool(r)&&std::abs(r.metres-200)<1e-6,"PPOS at a junction proceeds to the next taxiway without backtracking");
+    verify(!make_route_plan(p,"PPOS-T1-C",Vec2{150,50}),"PPOS still respects one-way partial taxiways");
+    verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L").error=="Current aircraft position is not available yet.","PPOS rejects unavailable position");
+    verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L",Vec2{60,151}).error=="Current position is too far from taxiway L1.","PPOS rejects a taxiway too far away");
+    verify(make_route_plan(route,"L1-PPOS",Vec2{60,8}).error=="PPOS can only be the first route item.","PPOS is reserved for the start of a route");
+
+    scenario("route/painted-centerline");
+    std::istringstream apt_paint("1 0 0 0 TEST Test\n"
+        "100 45 1 0 0.25 1 1 0 09 30.0 120.0 0 0 0 0 0 0 27 30.0 120.035 0 0 0 0 0 0\n"
+        "120 Taxiway centerline\n111 30.0 120.0 1\n112 30.0 120.0001 30.00005 120.00013 1\n115 30.0001 120.0002\n99\n");
+    const auto paint=read_airport(apt_paint).markings;
+    verify(paint.size()==2&&paint[0].points[11].y<0&&paint[1].points[1].y>0,"apt.dat stores the outgoing paint control point");
+    std::istringstream apt_split_paint("1 0 0 0 TEST Test\n"
+        "100 45 1 0 0.25 1 1 0 09 30.0 120.0 0 0 0 0 0 0 27 30.0 120.035 0 0 0 0 0 0\n"
+        "120 Split taxiway centerline\n111 30.0 120.0 60\n"
+        "112 30.0 120.0001 30.00005 120.00013 60\n111 30.0 120.0001 60\n"
+        "112 30.0 120.0001 30.000025 120.00019 60\n115 30.0001 120.0002\n99\n");
+    const auto split_paint=read_airport(apt_split_paint).markings;
+    verify(split_paint.size()==2&&length(split_paint[0].points.back()-split_paint[1].points.front())<1e-6&&
+        split_paint[0].points[11].y<0&&split_paint[1].points[1].y>0,"split paint controls belong to separate spans without spurious loops");
+    Airport curved;curved.icao="ZTST";curved.nodes={{1,{0,0}},{2,{0,100}},{3,{100,100}}};
+    curved.edges={{1,2,false,true,"A"},{2,3,false,true,"B"}};
+    std::vector<Vec2> centerline{{0,0},{0,75}};
+    for(int i=1;i<=12;++i) {
+        const double t=i/12.0;
+        centerline.push_back({25*t*t,100-25*(1-t)*(1-t)});
+    }
+    centerline.push_back({100,100});
+    curved.markings={{1,centerline},{3,{{0,0},{0,100},{100,100}}},{1,{{0,50},{-10,112}}}};
+    r=make_route_plan(curved,"A-B");
+    verify(r&&r.follows_markings&&r.points.size()>8&&r.metres<200&&
+        length(r.points.front()-Vec2{0,0})<1e-9&&length(r.points.back()-Vec2{100,100})<1e-9,"route matches ordered painted geometry and preserves its endpoints");
+    verify(!make_route_plan(curved,"B-A"),"paint cannot bypass directed taxiway connectivity");
+    curved.runways={{"09","27",{100,-300},{100,300},45}};
+    centerline.back()={75,100};
+    curved.markings={{1,centerline},{1,{{75,100},{85,103},{100,112}}},{1,{{75,100},{85,97},{100,88}}}};
+    r=make_route_plan(curved,"A-B-RW09");
+    verify(r&&r.follows_markings&&length(r.points[r.points.size()-2]-Vec2{75,100})<1e-6&&
+        length(r.points.back()-Vec2{100,100})<1e-6,"runway approach keeps the original endpoint at a marking fork");
+    curved.nodes[1]={0,-400};curved.nodes[3]={400,100};
+    centerline.front()={0,60};centerline.back()={40,100};curved.markings={{1,centerline}};
+    r=make_route_plan(curved,"A-B");
+    verify(r&&r.follows_markings&&r.points.size()>8&&r.points.front().y==-400&&r.points.back().x==400,
+        "local corners still match when the long approaches have no paint");
+
+    scenario("route/strict-wide-painted-loop");
+    const std::vector<Vec2> circuit{{0,0},{0,100},{100,100},{100,0},{0,0}};
+    curved.markings={{60,circuit}};
+    const auto marked=match_taxi_centerline_span(curved,circuit,false,true);
+    double matched_length=0;
+    for(size_t i=1;i<marked.size();++i)matched_length+=length(marked[i]-marked[i-1]);
+    verify(matched_length>370&&matched_length<402,"wide painted centerline covers the entire circuit, including the repeated start station");
+    curved.markings={{60,{{0,0},{0,80}}},{60,{{100,80},{100,0},{0,0}}}};
+    verify(match_taxi_centerline_span(curved,circuit,false,true).empty(),"strict execution cannot fill missing paint with navigation edges");
+
+    scenario("route/auto-taxi-speed-and-stop");
+    AutoTaxi taxi;
+    const std::vector<Vec2> taxi_path{{0,0},{0,650},{400,650}};
+    struct GroundPlant {double frame,spool,brake_lag,max_deceleration,steering_rate=45;bool matched=false;};
+    for(const auto model:{GroundPlant{.025,1.25,.08,3.4},GroundPlant{.06,2.8,.3,1.1},
+                          GroundPlant{.1,.7,.28,.85},GroundPlant{.1,1.25,.2,2.1,16.0,true}}) {
+        const auto dt=model.frame;
+        Vec2 taxi_pos{};
+        double heading=0,speed=0,yaw=0,wheel=0,thrust=0,brake=0,peak_speed=0,peak_turn=0;
+        int turn_direction=0,turn_reversals=0;
+        verify(taxi.arm(taxi_path,taxi_pos,speed,model.matched),"auto taxi arms close to route origin");
+        for(int frame=0;frame<18000&&taxi.state!=AutoTaxi::State::holding;++frame) {
+            const auto control=taxi.update(taxi_pos,heading,yaw,speed,dt,15,60);
+            thrust+=(control.throttle-thrust)*dt/model.spool;
+            brake+=(control.brake-brake)*dt/model.brake_lag;
+            speed=std::max(0.0,speed+(8*thrust-.045-model.max_deceleration*brake)*dt);
+            wheel+=std::clamp(control.steering-wheel,-model.steering_rate*dt,model.steering_rate*dt);
+            const double turn_rate=speed*std::tan(wheel*pi/180)/15*180/pi;
+            yaw+=(turn_rate-yaw)*dt/.14;
+            heading+=yaw*dt;
+            taxi_pos=taxi_pos+Vec2{std::sin(heading*pi/180),std::cos(heading*pi/180)}*(speed*dt);
+            peak_speed=std::max(peak_speed,speed);
+            if(std::abs(yaw)>2||(taxi_pos.y>625&&taxi_pos.x<27))peak_turn=std::max(peak_turn,speed);
+            if(std::abs(yaw)>3.5) {
+                const int direction=yaw>0?1:-1;
+                if(turn_direction&&turn_direction!=direction)++turn_reversals;
+                turn_direction=direction;
+            }
+        }
+        const auto peaks="; measured peaks "+std::to_string(peak_speed/kt)+" / "+std::to_string(peak_turn/kt)+" kt";
+        verify(peak_speed<=30*kt&&peak_speed>=20*kt&&peak_turn<=10*kt,"auto taxi obeys both speed caps with brake and engine lag"+peaks);
+        if(model.matched)verify(turn_reversals<=1,"graph corner does not excite repeated yaw reversals with slow nose-wheel steering");
+        verify(taxi.state==AutoTaxi::State::holding&&!taxi.fault&&taxi_pos.x>392&&taxi_pos.x<400,
+            "auto taxi stops before the route endpoint and holds");
+        verify(taxi.update(taxi_pos,heading,yaw,0,dt,15,60).brake==1,"stopped auto taxi holds the brakes");
+    }
+    verify(taxi.arm(taxi_path,{},0),"auto taxi can rearm after a stop");
+    const auto interruption=taxi.update({26,10},0,0,5,.025,15,60);
+    verify(taxi.fault&&taxi.state==AutoTaxi::State::stopping&&interruption.throttle==0&&interruption.brake==1,
+        "auto taxi brakes if it departs the route corridor");
+
+    scenario("route/auto-taxi-gentle-bend-speed");
+    constexpr double gentle_radius=120,gentle_angle=8.5*pi/180,approach_speed=16*kt;
+    std::vector<Vec2> gentle{{0,0},{0,300}};
+    for(int i=1;i<=12;++i) {
+        const auto angle=gentle_angle*i/12;
+        gentle.push_back({gentle_radius*(1-std::cos(angle)),300+gentle_radius*std::sin(angle)});
+    }
+    gentle.push_back(gentle.back()+Vec2{std::sin(gentle_angle),std::cos(gentle_angle)}*300);
+    verify(taxi.arm(gentle,{},approach_speed,true,0,true),"gentle painted curve is drivable");
+    for(int y=0;y<=300;y+=2)taxi.update({0,double(y)},0,0,approach_speed,.1,15,60);
+    for(int i=1;i<=12;++i) {
+        const auto control=taxi.update(gentle[i+1],8.5*i/12,approach_speed/gentle_radius*180/pi,approach_speed,.1,15,60);
+        verify(!control.turning&&control.target>12*kt&&control.target<=28*kt,"shallow bend is governed by curvature instead of the junction limit");
+    }
+    const auto offset_angle=11.8*pi/180;
+    const auto offset=Vec2{std::sin(offset_angle),std::cos(offset_angle)}*78;
+    const std::vector<Vec2> offset_track{{0,0},{0,300},Vec2{0,300}+offset,Vec2{0,600}+offset};
+    verify(taxi.arm(offset_track,{},12*kt,true,0,true),"Z4-like offset curve can arm");
+    for(int y=0;y<299;++y)taxi.update({0,double(y)},0,0,12*kt,.1,12,55);
+    const auto correcting=taxi.update({0,300},0,2,12*kt,.1,12,55);
+    verify(!correcting.turning&&correcting.target>10*kt,"preview steering does not relabel the Z4-like curve as a junction");
+
+    scenario("route/auto-taxi-forward-capture");
+    const std::vector<Vec2> ppos_path{{0,0},{16,0},{16,160}};
+    Airport apron;
+    apron.pavements={{1,{{{-10,-10},{30,-10},{30,170},{-10,170}}}}};
+    const auto capture=plan_taxi_capture(apron,ppos_path,{},10);
+    verify(capture&&capture->metres>16&&capture->track.size()>5&&length(capture->track.front())<1e-9&&
+        length(capture->track.back()-ppos_path.back())<1e-9&&ppos_path.size()==3,"auto taxi constructs a separate forward approach");
+    const auto capture_first=capture->track[1]-capture->track.front();
+    verify(std::abs(std::atan2(capture_first.x,capture_first.y)*180/pi-10)<4,"approach starts along the aircraft heading");
+    verify(taxi.arm(capture->track,{},0,true,capture->metres)&&taxi.joining(),"auto taxi arms on the approach");
+    verify(taxi.update({},10,0,0,.025,15,60).target<=4*kt,"forward approach uses a low speed target");
+    apron.pavements={
+        {1,{{{-10,-10},{3,-10},{3,170},{-10,170}}}},
+        {1,{{{12,-10},{30,-10},{30,170},{12,170}}}},
+    };
+    verify(!plan_taxi_capture(apron,ppos_path,{},10),"forward approach cannot cut across unpaved ground");
+
+    scenario("route/rolling-btv-exit-capture");
+    const Runway landing{"18","36",{0,0},{0,2000},45};
+    const std::vector<Vec2> painted_exit{{7.3,945},{9,955},{13.65,980},{19.76,1006},
+        {27.58,1033},{38,1060},{50,1100},{64,1128}};
+    verify(bool(btv_exit_capture(Airport{},painted_exit,landing,{0,965},0)),
+        "rolling handoff can join the paint ahead of the aircraft before the runway edge");
+    verify(!btv_exit_capture(Airport{},painted_exit,landing,{0,1035},0),
+        "rolling handoff cannot join after passing the last on-runway paint");
+
+    scenario("route/auto-taxi-n1-limit");
+    for(const double idle:{22.0,29.0,32.0}) {
+        TaxiN1Governor governor;governor.reset(idle);
+        double fan=idle,peak=idle;
+        std::array<double,10> commands{};
+        for(size_t frame=0;frame<1300;++frame) {
+            auto& delayed=commands[frame%commands.size()];
+            const double thrust=delayed;
+            delayed=governor.constrain(.22,fan,.025);
+            const double steady=idle+120*thrust;
+            fan+=(steady-fan)*.025/1.4;
+            peak=std::max(peak,fan);
+        }
+        verify(peak>idle+.5&&peak<TaxiN1Governor::limit,"governor applies thrust without crossing 35 percent N1 in the lag model");
+        verify(governor.constrain(.22,35,.025)==0,"governor demands idle at the N1 limit");
+    }
 
     scenario("plan/crew-consultation-lifecycle");
     auto entry=[](const char* code,double lon){IndexEntry x;x.icao=code;x.lat=0;x.lon=lon;return x;};

@@ -3,6 +3,10 @@
 #include "mac_platform.hpp"
 
 namespace oans {
+unsigned pressed_mouse_buttons() {
+    return static_cast<unsigned>([NSEvent pressedMouseButtons]);
+}
+
 std::string clipboard_text() {
     @autoreleasepool {
         NSString* text=[[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];

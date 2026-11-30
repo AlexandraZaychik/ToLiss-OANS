@@ -21,6 +21,7 @@ double dot(Vec2 a, Vec2 b);
 double length(Vec2 a);
 Vec2 local(double lat,double lon,double lat0,double lon0);
 struct Geo { double lat = 0, lon = 0; };
+struct RampParkingStripe { Geo origin; double heading = 0; };
 struct Runway {
     std::string name, reciprocal;
     Vec2 start, end;

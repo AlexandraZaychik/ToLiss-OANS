@@ -48,7 +48,8 @@ class A350Map {
 public:
     explicit A350Map(const std::filesystem::path& assets); // UI without airport geometry
     A350Map(const std::filesystem::path& assets,const IndexEntry& entry,
-            const std::filesystem::path& buildings={},const std::atomic<bool>* cancel=nullptr);
+            const std::filesystem::path& buildings={},const std::atomic<bool>* cancel=nullptr,
+            const std::vector<RampParkingStripe>& ramp_stripes={});
     ~A350Map();
     A350Map(const A350Map&)=delete;
     A350Map& operator=(const A350Map&)=delete;

@@ -22,12 +22,12 @@ class MenuArrangeTests(unittest.TestCase):
             path.write_bytes(self.original.encode("utf-8"))
             ordered = list(self.entries)
             # A root action can be moved to the front without changing its callback.
-            route = next(e for e in ordered if e.id == "route_plan")
-            ordered.remove(route)
-            ordered.insert(0, route)
+            about = next(e for e in ordered if e.id == "about")
+            ordered.remove(about)
+            ordered.insert(0, about)
             result = save(path, self.original, ordered)
             self.assertEqual(parse(read(path)), ordered)
-            self.assertEqual(parse(result)[0].action, 30)
+            self.assertEqual(parse(result)[0].action, 23)
             path.write_text("// changed externally\n" + result, encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "外部修改"):
                 save(path, result, self.entries)

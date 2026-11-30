@@ -969,16 +969,18 @@ someday check footer when in sloooow mode
 			index = cmdsAtom.ReadUInt16();
 			if (flags & dsf_CmdObjects)
 			{
+				if (currentDepth < 3) return dsf_ErrPoolOutOfRange;
 				inCallbacks->AddObjectWithMode_f(currentDefinition, DECODE_SCALED_CURRENT(index), planeDepths.at(currentPool) == 4 ? curObjMode : obj_ModeDraped, ref);
 			}
 			break;
 		case dsf_Cmd_ObjectRange				:
 			index1 = cmdsAtom.ReadUInt16();
 			index2 = cmdsAtom.ReadUInt16();
-				if (flags & dsf_CmdObjects)
-			for (index = index1; index < index2; ++index)
+			if (flags & dsf_CmdObjects)
 			{
-				inCallbacks->AddObjectWithMode_f(currentDefinition, DECODE_SCALED_CURRENT(index), planeDepths.at(currentPool) == 4 ? curObjMode : obj_ModeDraped, ref);
+				if (currentDepth < 3) return dsf_ErrPoolOutOfRange;
+				for (index = index1; index < index2; ++index)
+					inCallbacks->AddObjectWithMode_f(currentDefinition, DECODE_SCALED_CURRENT(index), planeDepths.at(currentPool) == 4 ? curObjMode : obj_ModeDraped, ref);
 			}
 			break;
 

@@ -19,6 +19,10 @@
 #include "core.hpp"
 #include "route_plan.hpp"
 #include "route_clip.hpp"
+#include "auto_taxi.hpp"
+#include "btv_rollout.hpp"
+#include "btv_taxi_handoff.hpp"
+#include "taxi_capture.hpp"
 #include "menu_layout.hpp"
 #include "menu_language.hpp"
 #include "about_panel.hpp"
@@ -57,7 +61,7 @@
 
 using namespace oans;
 namespace {
-constexpr const char* version="0.4.54";
+constexpr const char* version="0.4.55";
 constexpr float white[3]={1,1,1},cyan[3]={.20f,.90f,1},green[3]={0,1,0},amber[3]={1,.65f,0};
 constexpr float taxi_yellow[3]={.95f,.83f,0},magenta[3]={1,.35f,1};
 AtlasFont map_font;
@@ -178,8 +182,9 @@ Config config;
 double status_bar_height() {return config.status_bar&&!config.test?stus_bar_height:0;}
 FmsPort fms_port;
 const aircraft::Backend* aircraft_backend=nullptr;
+bool ff767_nd() {return aircraft_backend&&std::strcmp(aircraft_backend->id,"ff767")==0;}
 bool plan_airport_supported() {
-    return aircraft_backend&&uses_airbus_flight_phases(aircraft_backend->id);
+    return ff767_nd()||(aircraft_backend&&uses_airbus_flight_phases(aircraft_backend->id));
 }
 const aircraft::DataAccess aircraft_data{value,[](const std::string& key,int i){return dr(key).numeric(i);}};
 bool oans_arc[2]={false,false};
@@ -206,9 +211,14 @@ int nd_on[2]={0,0}; // 787: off / ND pane / full display; other aircraft: off / 
 magknight::RangeControl mk_range_control;
 bool mk_was_airborne=false;
 bool three_stage_nd() {return aircraft_backend&&std::strcmp(aircraft_backend->id,"magknight")==0;}
+bool boeing_nd() {return three_stage_nd()||ff767_nd();}
+const double (*nd_corners(int side))[3] {
+    return aircraft_backend&&aircraft_backend->nd_corners?
+        aircraft_backend->nd_corners(aircraft_data,side):profile::current.nd_corners[side];
+}
 bool nd_half_right(int side) {const int i=side*4;return aircraft_data.value("mk_nav",i,0)!=1&&aircraft_data.value("mk_nav",i+1,0)==1;}
 double nd_aspect(int id) {
-    return id<2&&three_stage_nd()?magknight::display::aspect(profile::current.nd_corners[id],nd_on[id]):1;
+    return id<2&&boeing_nd()?magknight::display::aspect(nd_corners(id),ff767_nd()?2:nd_on[id]):1;
 }
 Vec2 map_pointer(int id,Vec2 p) {p.x=magknight::display::map_x(p.x,nd_aspect(id));return p;}
 std::array<double,4> nd_render_uv(int side) {
@@ -234,16 +244,67 @@ bool search_built[3]={false,false,false};
 int runway_index=-1;
 XPLMWindowID window=nullptr,mouse_window=nullptr,test_window=nullptr,about_window=nullptr;
 XPLMWindowID route_window=nullptr;
+XPLMWindowID btv_window=nullptr;
+struct BtvForm {
+    std::array<std::string,3> fields;
+    RouteMessage error;
+    std::optional<BtvTarget> target;
+    Runway runway;
+    Geo airport_origin;
+    BtvRollout rollout;
+    std::shared_ptr<const Airport> airport_data;
+    std::vector<Vec2> exit_track;
+    size_t selected=0;
+    bool focused=false,replace=false,loading=false,complete=false;
+    bool auto_taxi_armed=false,waiting_for_position=false;
+} btv_form;
+struct BtvRefs {
+    Ref brake_override,left_brake,right_brake,external_override,manual_left,manual_right;
+    Ref parking,replay,time_scale,heading,lever,reverse,spoilers,spoilers_deployed,friction,total_left,total_right;
+    Ref pilot_axes,pilot_axes_available;
+    std::array<Ref,3> autobrakes;
+    double brake_response_wait=0;
+    bool owned=false;
+} btv_refs;
+struct BtvTaxiHandoff {
+    static constexpr double window=10,stable_required=2,lever_limit=.35;
+    std::shared_ptr<const Airport> airport;
+    std::vector<Vec2> track;
+    Runway runway;
+    BtvRefs sensors;
+    double elapsed=0;
+    std::optional<double> ready_since={};
+    bool controls_bound=false,command_input=false;
+};
+std::optional<BtvTaxiHandoff> btv_handoff;
 RoutePlan route_plan;
+AutoTaxi auto_taxi;
+struct TaxiRefs {
+    Ref steer_override,brake_override,throttle_override,steer,steer_actual,left_brake,right_brake,throttle;
+    Ref steerable,gear_z,steering_limit,engines,running,n1,lever,parking,parking_valve,replay,time_scale,yaw_rate;
+    Ref pilot_axes,pilot_axes_available;
+    std::array<Ref,4> pilot_steering;
+    TaxiN1Governor n1_governor;
+    RouteMessage n1_fault;
+    std::shared_ptr<const Airport> airport_data;
+    int gear=-1,engine_count=0;
+    double wheelbase=0,max_steering=0;
+    double parking_release_time=0;
+    bool owned=false,toliss=false,waiting_for_idle=false;
+} taxi_refs;
+std::vector<std::pair<XPLMCommandRef,void*>> taxi_brake_commands;
+std::vector<XPLMCommandRef> taxi_rudder_commands;
+RouteMessage taxi_message;
 std::vector<std::array<Vec2,4>> route_quads;
-std::string route_query,route_message="Enter a route, then press Apply or Enter.";
+std::string route_query;
+RouteMessage route_message{"Enter a route, then show it on the ND or start auto taxi.","输入路线后，可显示到 ND 或启动自动滑行。"};
 bool route_focused=false,route_dragging=false;
 size_t route_caret=0,route_anchor=0,route_first=0;
 std::string route_window_title;
 std::string route_pending_icao,route_pending_query;
 XPLMMenuID menu=nullptr;int menu_item=-1;
 struct MenuBinding {XPLMMenuID menu=nullptr;int index=-1;};
-std::array<MenuBinding,43> menu_bindings{};
+std::array<MenuBinding,44> menu_bindings{};
 std::vector<MenuBinding> menu_label_bindings;
 std::vector<XPLMMenuID> submenus;
 void check_menu_action(int action,bool checked) {
@@ -255,6 +316,7 @@ void check_menu_action(int action,bool checked) {
 bool chinese_menu() {
     return menu_uses_chinese(config.language,XPLMGetLanguage()==xplm_Language_Chinese);
 }
+void update_route_title();
 void update_language_menu() {
     const bool chinese=chinese_menu();
     for(size_t i=0;i<menu_label_bindings.size();++i) {
@@ -263,6 +325,7 @@ void update_language_menu() {
     }
     check_menu_action(40,config.language==MenuLanguage::english);
     check_menu_action(41,config.language==MenuLanguage::chinese);
+    update_route_title();
 }
 
 void update_cursor_menu() {
@@ -270,6 +333,7 @@ void update_cursor_menu() {
 }
 
 bool draw_registered=false,loop_registered=false;
+bool ff767_draw_registered=false;
 double render_gain=1,render_aspect=1;
 std::vector<std::pair<XPLMCommandRef,int>> commands;
 std::shared_ptr<Airport> airport;
@@ -347,6 +411,9 @@ double airport_minimum_runway=0; // Protected by db_mutex, including worker publ
 double airport_minimum_width=0;
 std::optional<IndexEntry> request;
 std::optional<IndexEntry> advisory_request;
+unsigned btv_request_id=0;
+std::optional<std::pair<unsigned,IndexEntry>> btv_airport_request;
+std::optional<std::pair<unsigned,std::shared_ptr<Airport>>> pending_btv_airport;
 std::shared_ptr<Airport> advisory_airport,pending_advisory;
 std::string advisory_requested;
 std::shared_ptr<Airport> pending_airport;
@@ -450,7 +517,7 @@ std::string form_encode(const std::string& input) {
 #ifdef _WIN32
 std::string post_overpass(const char* host,const std::string& body) {
     const std::wstring wide_host(host,host+std::strlen(host));
-    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.4.54 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.4.55 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                       WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
     if(!session.value)throw std::runtime_error(winhttp_error("WinHttpOpen"));
     if(!WinHttpSetTimeouts(session.value,10000,10000,20000,45000))
@@ -504,7 +571,7 @@ bool has_nonempty_osm_elements(const std::string& json) {
 
 std::shared_ptr<A350Map> download_osm_map(const IndexEntry& entry,const std::filesystem::path& assets,
                                           const std::filesystem::path& cache_file,const std::atomic<bool>& cancel,
-                                          std::string& warning) {
+                                          std::string& warning,const std::vector<RampParkingStripe>& ramp_stripes) {
     OANS_TRACE_SCOPE();
     std::string icao=entry.icao;
     std::transform(icao.begin(),icao.end(),icao.begin(),[](unsigned char c){return static_cast<char>(std::toupper(c));});
@@ -533,7 +600,7 @@ std::shared_ptr<A350Map> download_osm_map(const IndexEntry& entry,const std::fil
                 file.write(response.data(),static_cast<std::streamsize>(response.size()));
                 if(!file)throw std::runtime_error("cannot write temporary OSM cache");
             }
-            auto map=std::make_shared<A350Map>(assets,entry,temporary,&cancel);
+            auto map=std::make_shared<A350Map>(assets,entry,temporary,&cancel,ramp_stripes);
             if(cancel.load()) {std::filesystem::remove(temporary,ignored);return {};}
 #ifdef _WIN32
             if(!MoveFileExW(temporary.c_str(),cache_file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
@@ -551,7 +618,12 @@ std::shared_ptr<A350Map> download_osm_map(const IndexEntry& entry,const std::fil
     warning="OSM fallback failed: "+errors;return {};
 }
 
-struct MapLoadResult {std::shared_ptr<A350Map> map;std::string note;bool download_osm=false;};
+struct MapLoadResult {
+    std::shared_ptr<A350Map> map;
+    std::string note;
+    bool download_osm=false;
+    std::vector<RampParkingStripe> ramp_stripes;
+};
 
 MapLoadResult load_airport_map(const IndexEntry& entry,const std::filesystem::path& plugin_root,
                                const std::atomic<bool>& cancel) {
@@ -561,13 +633,22 @@ MapLoadResult load_airport_map(const IndexEntry& entry,const std::filesystem::pa
     const auto osm_file=plugin_root/"cache"/("osm2_"+entry.icao+".json");
     std::shared_ptr<A350Map> dsf_map;
     std::string dsf_reason;
+    std::vector<RampParkingStripe> ramp_stripes;
+    bool scanned_stripes=false;
+    auto read_stripes=[&] {
+        if(scanned_stripes||cancel.load())return;
+        scanned_stripes=true;
+        try {ramp_stripes=read_ramp_parking_stripes(sim_dir,entry,cancel);}
+        catch(const std::exception& e) {OANS_TRACE("Ramp parking stripes: "+std::string(e.what()));}
+    };
     auto is_regular_file=[](const std::filesystem::path& path) {
         std::error_code error;return std::filesystem::is_regular_file(path,error);
     };
     if(cancel.load())return {};
     if(is_regular_file(dsf_file)) {
+        read_stripes();
         try {
-            auto map=std::make_shared<A350Map>(assets,entry,dsf_file,&cancel);
+            auto map=std::make_shared<A350Map>(assets,entry,dsf_file,&cancel,ramp_stripes);
             if(cancel.load())return {};
             if(has_building_geometry(*map))return {std::move(map),"Building source: reused DSF cache for "+entry.icao,false};
         } catch(const std::exception&) {
@@ -576,26 +657,30 @@ MapLoadResult load_airport_map(const IndexEntry& entry,const std::filesystem::pa
     }
     try {
         OANS_TRACE("DSF extraction begin airport="+entry.icao);
-        const auto extracted=extract_runtime_dsf(sim_dir,entry,plugin_root/"cache",cancel);
+        auto extracted=extract_runtime_dsf(sim_dir,entry,plugin_root/"cache",cancel);
+        ramp_stripes=std::move(extracted.ramp_stripes);
+        scanned_stripes=true;
         dsf_reason=extracted.note;
         if(!extracted.cache.empty()&&!cancel.load()) {
-            dsf_map=std::make_shared<A350Map>(assets,entry,extracted.cache,&cancel);
+            dsf_map=std::make_shared<A350Map>(assets,entry,extracted.cache,&cancel,ramp_stripes);
             if(has_building_geometry(*dsf_map))return {std::move(dsf_map),extracted.note,false};
             dsf_reason="runtime DSF footprints could not produce map geometry";
         }
     } catch(const std::exception& e) {dsf_reason=std::string("runtime DSF extraction failed: ")+e.what();}
+    read_stripes();
     if(cancel.load())return {};
     if(is_regular_file(osm_file)) {
         try {
-            auto map=std::make_shared<A350Map>(assets,entry,osm_file,&cancel);
+            auto map=std::make_shared<A350Map>(assets,entry,osm_file,&cancel,ramp_stripes);
             if(has_building_geometry(*map))return {std::move(map),"Building fallback: reused cached OSM data ("+dsf_reason+")",false};
         } catch(const std::exception&) {
             // A damaged cache should not block a fresh request; the old file is replaced only after validation.
         }
     }
     if(cancel.load())return {};
-    if(!dsf_map)dsf_map=std::make_shared<A350Map>(assets,entry,std::filesystem::path{},&cancel);
-    return {std::move(dsf_map),"Building fallback: OSM download queued in background ("+dsf_reason+")",true};
+    if(!dsf_map)dsf_map=std::make_shared<A350Map>(assets,entry,std::filesystem::path{},&cancel,ramp_stripes);
+    return {std::move(dsf_map),"Building fallback: OSM download queued in background ("+dsf_reason+")",
+        true,std::move(ramp_stripes)};
 }
 
 void building_worker_main() {
@@ -611,26 +696,34 @@ void building_worker_main() {
         std::string warning;
         std::shared_ptr<A350Map> map;
         std::string note;
+        auto publish=[&] {
+            if(map&&last_requested==job->icao&&(!pending_airport||pending_airport->icao==job->icao)) {
+                pending_map=std::move(map);pending_map_icao=job->icao;pending_map_is_building_refresh=true;
+                pending_map_note=note;
+                if(!warning.empty())pending_map_note+="; "+warning;
+            } else if(!warning.empty()&&last_requested==job->icao) {
+                pending_map_note="Building fallback failed for "+job->icao+": "+warning;pending_map_icao=job->icao;
+            }
+        };
         try {
             OANS_TRACE("Building job "+job->icao);
             auto loaded=load_airport_map(*job,plugin_dir,stop_worker);
             map=std::move(loaded.map);note=std::move(loaded.note);
             if(loaded.download_osm&&!stop_worker) {
+                if(!loaded.ramp_stripes.empty()) {
+                    // Local paint is ready even if the building download is slow.
+                    std::lock_guard<std::mutex> lock(db_mutex);
+                    if(!stop_worker)publish();
+                }
                 auto downloaded=download_osm_map(*job,plugin_dir/"assets",
-                    plugin_dir/"cache"/("osm2_"+job->icao+".json"),stop_worker,warning);
+                    plugin_dir/"cache"/("osm2_"+job->icao+".json"),stop_worker,warning,loaded.ramp_stripes);
                 if(downloaded) {map=std::move(downloaded);note="Building fallback: downloaded and cached OSM data for "+job->icao+"; "+note;}
             }
         } catch(const std::exception& e) {warning=e.what();}
         std::lock_guard<std::mutex> lock(db_mutex);
         building_pending.erase(job->icao);
         if(stop_worker)continue;
-        if(map&&last_requested==job->icao&&(!pending_airport||pending_airport->icao==job->icao)) {
-            pending_map=std::move(map);pending_map_icao=job->icao;pending_map_is_building_refresh=true;
-            pending_map_note=std::move(note);
-            if(!warning.empty())pending_map_note+="; "+warning;
-        } else if(!warning.empty()&&last_requested==job->icao) {
-            pending_map_note="Building fallback failed for "+job->icao+": "+warning;pending_map_icao=job->icao;
-        }
+        publish();
     }
 }
 
@@ -649,15 +742,21 @@ void worker_main() {
         index_ready=true;
         while(!stop_worker) {
             std::optional<IndexEntry> job;bool advisory_job=false;
-            {std::unique_lock<std::mutex> lock(db_mutex);db_cv.wait(lock,[]{return stop_worker||request.has_value()||advisory_request.has_value();});
+            std::optional<unsigned> btv_job;
+            {std::unique_lock<std::mutex> lock(db_mutex);db_cv.wait(lock,[]{return stop_worker||request||advisory_request||btv_airport_request;});
                 if(stop_worker)return;
                 // Ownship advisory data takes priority over optional map geometry.
                 if(advisory_request) {job=std::move(advisory_request);advisory_request.reset();advisory_job=true;}
+                else if(btv_airport_request) {
+                    btv_job=btv_airport_request->first;
+                    job=std::move(btv_airport_request->second);btv_airport_request.reset();
+                }
                 else {job=std::move(request);request.reset();}}
             try {
                 OANS_TRACE("Worker airport="+job->icao+" file="+job->file.u8string()+" offset="+std::to_string(job->offset));
                 auto loaded=std::make_shared<Airport>(load_airport(*job));
                 if(advisory_job) {std::lock_guard<std::mutex> lock(db_mutex);pending_advisory=std::move(loaded);continue;}
+                if(btv_job) {std::lock_guard<std::mutex> lock(db_mutex);pending_btv_airport.emplace(*btv_job,std::move(loaded));continue;}
                 // Publish airport/runway geometry immediately. Scenery decoding and
                 // network fallback use the separate building worker, so advisory
                 // requests never wait behind DSF IO/decompression.
@@ -677,6 +776,7 @@ void worker_main() {
                 }
             }
             catch(const std::exception& e) {std::lock_guard<std::mutex> lock(db_mutex);
+                if(btv_job) {pending_btv_airport.emplace(*btv_job,nullptr);continue;}
                 if(advisory_job?advisory_requested==job->icao:last_requested==job->icao) {
                     worker_error=e.what();if(!advisory_job)airport_map_loading=false;
                 }}
@@ -1486,7 +1586,7 @@ void draw_map(int id,bool nd) {
         input.radius=m.radius;input.bottom=m.bottom;input.width=m.width;
         input.lat=value("lat");input.lon=value("lon");input.psi=value("psi");input.mag=value("magpsi");
         input.simple_stand_names=config.simple_stand_names;
-        input.boeing_full_compass=nd&&three_stage_nd()&&nd_on[id]!=0;
+        input.boeing_full_compass=nd&&boeing_nd()&&nd_on[id]!=0;
         input.detail_quality=config.detail_quality;
         input.position_valid=aircraft_position_ready(id<2?id:-1);
         if(config.adsb_in)input.traffic=traffic_targets;
@@ -1544,8 +1644,8 @@ void draw_map(int id,bool nd) {
             text(300-map_text_width(message,22)*.5,300,message,loading?white:amber,-1,22);
         }
     }
-    if(nd&&three_stage_nd()&&nd_on[id]!=0&&mode==3&&view.follow) {
-        // The heading line reaches the compass apex in both 787 layouts.
+    if(nd&&boeing_nd()&&nd_on[id]!=0&&mode==3&&view.follow) {
+        // Draw the Boeing heading line and half-range mark inside the ARC.
         line({300,m.anchor.y+18},{300,m.anchor.y+m.radius},white,1);
         const double marker=m.anchor.y+m.radius*.5;
         line({291,marker},{309,marker},white,1);
@@ -1554,12 +1654,12 @@ void draw_map(int id,bool nd) {
         text(285-map_text_width(label,10),marker-3,label,white,-1,10,false);
     }
     // Flight information and compact airport header follow the A350 hierarchy.
-    rect(0,nd&&three_stage_nd()&&nd_on[id]!=0?(nd_on[id]==2&&mode!=4?526:540):552,600,600,bg);
+    rect(0,nd&&boeing_nd()&&nd_on[id]!=0?((ff767_nd()||nd_on[id]==2)&&mode!=4?526:540):552,600,600,bg);
     const std::string airport_label=airport?((airport->icao_explicit?"":"IDENT ")+airport->icao+
         (airport->iata.empty()?"":"  "+airport->iata)):"----";
     const bool heading=view.orientation<0?(mode==2||mode==3):view.orientation==1;
-    if(nd&&three_stage_nd()&&nd_on[id]!=0) {
-        const bool half=nd_on[id]==1;
+    if(nd&&boeing_nd()&&nd_on[id]!=0) {
+        const bool half=three_stage_nd()&&nd_on[id]==1;
         const double header_gain=render_gain;
         if(half)render_gain=std::min(1.0,render_gain*1.6);
         // 787 display reference: compact flight data on the left, a
@@ -1581,9 +1681,11 @@ void draw_map(int id,bool nd) {
             text(8,551,"GS",white,40,10);
             text(42,551,std::to_string(static_cast<int>(value("speed")/kt+.5)),white,45,12);
         } else {
-            placeholder(182,298,"MAP",mode!=4);placeholder(303,418,"PLAN",mode==4);
-            placeholder(557,590,"MENU",false);
-            line({570,569},{573.5,565},white,1);line({573.5,565},{577,569},white,1);
+            if(three_stage_nd()) {
+                placeholder(182,298,"MAP",mode!=4);placeholder(303,418,"PLAN",mode==4);
+                placeholder(557,590,"MENU",false);
+                line({570,569},{573.5,565},white,1);line({573.5,565},{577,569},white,1);
+            } else text(260,572,mode==4?"PLAN OANS":"MAP OANS",green,105,14);
             text(1,544,"GS",white,35,13);
             text(1,529,std::to_string(static_cast<int>(value("speed")/kt+.5)),white,46,13);
             text(36,544,"TAS",white,35,13);
@@ -1855,7 +1957,7 @@ int gauge_draw(XPLMDrawingPhase,int,void*) {
         const double now=XPLMGetElapsedTime();
         if(!enabled||now-heartbeat>1)return 1;
         const int rt=static_cast<int>(value("rt"));OANS_TRACE("Gauge panel_render_type="+std::to_string(rt)+" enabled="+std::to_string(enabled)+" profile="+std::to_string(profile_ok)+" aircraft="+std::to_string(aircraft_ok));if(rt>=0&&rt<=2)++pass_count[rt];
-        if(rt!=1&&rt!=2)return 1;
+        if(rt!=2&&(rt!=1||ff767_nd()))return 1;
         auto& trace=panel_trace[rt];trace.time=now;
         bool overlay[2]={},nd_task[2]={},advisory_nd[2]={},advisory_pfd[2]={},draw_needed=false;
         for(int side=0;side<2;++side) {
@@ -1913,6 +2015,9 @@ int gauge_draw(XPLMDrawingPhase,int,void*) {
             for(auto& reason:trace.blocked)if(reason.empty())reason="INVALID PANEL TEXTURE TRANSFORM";
             return 1;
         }
+        // These 767 layouts were calibrated in the complete, wide panel atlas.
+        if(ff767_nd()&&(viewport[2]<2000||viewport[3]<1000||
+                        std::abs(double(viewport[2])/viewport[3]-2)>.05))return 1;
         const double l=target->l,b=target->b,w=target->w,h=target->h;
         if(sample) {
             trace.target[0]=l;trace.target[1]=b;trace.target[2]=l+w;trace.target[3]=b+h;
@@ -1991,7 +2096,7 @@ void update_click_projection() {
     for(int side=0;side<2;++side)if(nd_overlay_available(side)) {
         std::array<Vec2,4> q;bool valid=true;
         for(int k=0;k<4;++k) {
-            const auto& full=profile::current.nd_corners[side];
+            const auto full=nd_corners(side);
             const auto v=three_stage_nd()?magknight::display::corner(full,k,nd_on[side],nd_half_right(side)):
                 std::array<double,3>{full[k][0],full[k][1],full[k][2]};
             double e[4]={},c[4]={};
@@ -2407,7 +2512,541 @@ int test_wheel(XPLMWindowID w,int x,int y,int,int clicks,void*) {
     }
     return 1;
 }
-const Box route_field{20,144,620,184},route_apply{20,88,170,124},route_clear{190,88,340,124},route_close{470,88,620,124};
+const Box route_field{20,144,620,184},route_apply{20,88,155,124},route_clear{165,88,300,124},
+    route_auto_taxi{310,88,480,124},route_close{490,88,620,124};
+bool taxi_active() {return auto_taxi.state!=AutoTaxi::State::off;}
+void release_btv_brakes() {
+    if(btv_refs.owned&&btv_refs.brake_override.get()==1) {
+        XPLMSetDataf(btv_refs.left_brake.id,0);
+        XPLMSetDataf(btv_refs.right_brake.id,0);
+        XPLMSetDatai(btv_refs.brake_override.id,0);
+    }
+    btv_refs.owned=false;
+    btv_refs.brake_response_wait=0;
+}
+void disengage_btv(RouteMessage message={},bool complete=false) {
+    release_btv_brakes();
+    if(btv_form.target&&!message.english.empty())log("BTV: "+message.english);
+    btv_refs={};
+    btv_form.target.reset();btv_form.loading=false;btv_form.rollout={};
+    btv_form.airport_data.reset();
+    btv_form.exit_track.clear();
+    btv_form.auto_taxi_armed=false;
+    btv_form.waiting_for_position=false;
+    btv_handoff.reset();
+    btv_form.error=std::move(message);btv_form.complete=complete;
+}
+bool bind_btv_controls() {
+    if(!aircraft_ok||!aircraft_backend||std::strcmp(aircraft_backend->id,"toliss")!=0)return false;
+    auto& r=btv_refs;
+    r.brake_override.bind("AirbusFBW/BrakePedalInputOverride");
+    r.left_brake.bind("AirbusFBW/BrakePedalInputLeft");r.right_brake.bind("AirbusFBW/BrakePedalInputRight");
+    if(!r.brake_override.writable||!(r.brake_override.type&xplmType_Int)||
+       !r.left_brake.writable||!(r.left_brake.type&xplmType_Float)||
+       !r.right_brake.writable||!(r.right_brake.type&xplmType_Float))return false;
+    r.external_override.bind("sim/operation/override/override_toe_brakes");
+    r.manual_left.bind("sim/cockpit2/controls/left_brake_ratio");r.manual_right.bind("sim/cockpit2/controls/right_brake_ratio");
+    r.parking.bind("AirbusFBW/ParkBrake");r.replay.bind("sim/time/is_in_replay");r.time_scale.bind("sim/time/sim_speed");
+    r.heading.bind("sim/flightmodel/position/true_psi");r.lever.bind("sim/flightmodel/engine/ENGN_thro");
+    r.reverse.bind("sim/flightmodel2/engines/thrust_reverser_deploy_ratio");
+    r.spoilers.bind("sim/flightmodel2/wing/speedbrake1_deg");r.friction.bind("sim/weather/region/runway_friction");
+    r.spoilers_deployed.bind("AirbusFBW/SpdBrakeDeployed");
+    r.total_left.bind("AirbusFBW/TotLeftBrake");r.total_right.bind("AirbusFBW/TotRightBrake");
+    r.pilot_axes.bind("sim/joystick/joy_mapped_axis_value");r.pilot_axes_available.bind("sim/joystick/joy_mapped_axis_avail");
+    r.autobrakes[0].bind("AirbusFBW/AutoBrkLo");r.autobrakes[1].bind("AirbusFBW/AutoBrkMed");r.autobrakes[2].bind("AirbusFBW/AutoBrkMax");
+    for(const auto* ref:{&r.external_override,&r.manual_left,&r.manual_right,&r.parking,&r.replay,&r.time_scale,&r.heading,&r.friction})
+        if(!ref->numeric())return false;
+    for(const auto& ref:r.autobrakes)if(!ref.numeric())return false;
+    return r.lever.numeric(1)&&r.reverse.numeric(1)&&r.spoilers.numeric(3)&&r.pilot_axes.numeric(7)&&
+           r.pilot_axes_available.numeric(7)&&dr("ground").numeric(2)&&dr("speed").numeric()&&dr("paused").numeric();
+}
+bool pilot_brake_axis(const Ref& axes,const Ref& available) {
+    for(int axis:{6,7})if(available.get(axis)>0&&axes.get(axis)>.05)return true;
+    return false;
+}
+bool btv_brakes_available(const BtvRefs& r=btv_refs) {
+    return !taxi_active()&&r.brake_override.get()==(r.owned?1:0)&&r.external_override.get()==0;
+}
+bool btv_manual_braking(const BtvRefs& r=btv_refs) {
+    return r.parking.get()>.05||pilot_brake_axis(r.pilot_axes,r.pilot_axes_available)||
+           (!r.owned&&(r.manual_left.get()>.05||r.manual_right.get()>.05))||
+           std::any_of(r.autobrakes.begin(),r.autobrakes.end(),[](const Ref& ref){return ref.get()>.05;});
+}
+bool btv_go_around(bool on_ground) {
+    for(int i:{0,1})if(btv_refs.reverse.get(i)<.1&&btv_refs.lever.get(i)>(on_ground?.35:.85))return true;
+    return false;
+}
+void complete_btv() {
+    std::optional<BtvTaxiHandoff> handoff;
+    if(btv_form.auto_taxi_armed&&btv_form.airport_data&&!btv_form.exit_track.empty()) {
+        handoff.emplace(BtvTaxiHandoff{std::move(btv_form.airport_data),std::move(btv_form.exit_track),btv_form.runway,btv_refs});
+        handoff->sensors.owned=false;
+    }
+    disengage_btv({"BTV complete. Exit speed reached.","BTV 完成，已达到出口目标速度。"},true);
+    btv_handoff=std::move(handoff);
+}
+void update_btv(double elapsed) {
+    if(!btv_form.target) {
+        if(btv_form.auto_taxi_armed&&!btv_form.loading&&(value("ground",1)>0||value("ground",2)>0))
+            disengage_btv();
+        return;
+    }
+    if(!btv_brakes_available()||btv_manual_braking()) {
+        disengage_btv({"BTV off. Brakes taken over.","BTV 已退出，刹车已交还。"});return;
+    }
+    if(btv_refs.replay.get()!=0) {
+        disengage_btv({"BTV off. Replay active.","BTV 已退出，模拟器正在回放。"});return;
+    }
+    if(btv_refs.time_scale.get()!=1) {
+        disengage_btv({"BTV off. Simulation speed is not 1x.","BTV 已退出，模拟速率须为 1 倍。"});return;
+    }
+    if(value("paused")!=0||elapsed==0)return;
+    const bool left_main=value("ground",1)>0,right_main=value("ground",2)>0;
+    const bool main_ground=left_main||right_main;
+    const bool position_ready=aircraft_position_ready();
+    if(!position_ready) {
+        if(!main_ground&&value("ground",0)<=0&&btv_form.rollout.state==BtvRollout::State::armed) {
+            if(!btv_form.waiting_for_position)log("BTV: waiting for aircraft navigation position");
+            btv_form.waiting_for_position=true;
+        } else disengage_btv({"BTV off. Aircraft position unavailable.","BTV 已退出，机载位置不可用。"});
+        return;
+    }
+    if(btv_form.waiting_for_position) {
+        btv_form.waiting_for_position=false;
+        log("BTV: aircraft navigation position restored");
+    }
+    if(btv_go_around(main_ground)) {
+        disengage_btv({"BTV off. Forward thrust applied.","BTV 已退出，检测到前向推力。"});return;
+    }
+    const auto& runway=btv_form.runway;
+    const auto origin=btv_form.airport_origin;
+    const auto position=runway.station(local(value("lat"),value("lon"),origin.lat,origin.lon));
+    const auto axis=runway.axis();
+    const double heading=btv_refs.heading.get(),speed=value("speed"),friction=btv_refs.friction.get();
+    if(!std::isfinite(heading)||!std::isfinite(speed)||speed<0||!std::isfinite(friction)||friction<0||friction>15) {
+        disengage_btv({"BTV off. Invalid flight data.","BTV 已退出，飞行数据无效。"});return;
+    }
+    const double heading_error=std::remainder(heading-std::atan2(axis.x,axis.y)*180/pi,360.0);
+    bool spoilers=btv_refs.spoilers_deployed.get()>0;
+    for(int i=0;i<4;++i)spoilers|=std::abs(btv_refs.spoilers.get(i))>=15;
+    auto& rollout=btv_form.rollout;
+    rollout.step(*btv_form.target,position,speed,heading_error,runway.length(),runway.width,main_ground,
+                 left_main&&right_main&&value("ground",0)>0,spoilers,friction,elapsed);
+    using State=BtvRollout::State;
+    switch(rollout.state) {
+        case State::complete:
+            if(left_main&&right_main&&value("ground",0)>0)complete_btv();
+            else disengage_btv({"BTV complete. Take control.","BTV 已完成，请接管。"},true);
+            return;
+        case State::missed:disengage_btv({"BTV target missed. Brake manually.","未达到 BTV 目标，请手动刹车。"});return;
+        case State::disengaged:disengage_btv({"BTV off. Check runway and touchdown.","BTV 已退出，请检查跑道和接地。"});return;
+        default:break;
+    }
+    if(rollout.pedal<=0) {release_btv_brakes();return;}
+    auto& r=btv_refs;
+    if(!r.owned) {
+        XPLMSetDatai(r.brake_override.id,1);
+        if(r.brake_override.get()!=1) {
+            disengage_btv({"BTV off. Cannot acquire brakes.","BTV 已退出，无法接管刹车。"});return;
+        }
+        r.owned=true;
+        log("BTV: brake control acquired");
+    }
+    const auto pedal=static_cast<float>(rollout.pedal);
+    XPLMSetDataf(r.left_brake.id,pedal);XPLMSetDataf(r.right_brake.id,pedal);
+    const bool no_response=pedal>.3f&&r.total_left.numeric()&&r.total_right.numeric()&&
+        (r.total_left.get()<.02||r.total_right.get()<.02);
+    r.brake_response_wait=no_response?r.brake_response_wait+elapsed:0;
+    if(r.brake_response_wait>1.5)
+        disengage_btv({"BTV off. Brakes not responding.","BTV 已退出，刹车没有响应。"});
+}
+void write_taxi_controls(const TaxiControl& control,double elapsed=0) {
+    if(taxi_refs.toliss) {
+        // Use the same tiller and low-power mapping as the online ToLiss test.
+        const float tiller=static_cast<float>(std::copysign(
+            std::pow(std::min(1.0,std::abs(control.steering)/75),1/2.535),control.steering));
+        const float power=control.throttle<=0?0:static_cast<float>(std::min(.145,.061+.38*control.throttle));
+        float inputs[]={power,power,0,0,power};
+        XPLMSetDataf(taxi_refs.steer.id,tiller);
+        XPLMSetDatavf(taxi_refs.throttle.id,inputs,0,5);
+        XPLMSetDataf(taxi_refs.left_brake.id,static_cast<float>(control.brake));
+        XPLMSetDataf(taxi_refs.right_brake.id,static_cast<float>(control.brake));
+        return;
+    }
+    float angle=static_cast<float>(control.steering);
+    XPLMSetDatavf(taxi_refs.steer.id,&angle,taxi_refs.gear,1);
+    const auto current=taxi_refs.steer_actual.get(taxi_refs.gear);
+    const auto travel=AutoTaxi::steering_rate*std::clamp(elapsed,0.0,.15);
+    float actual=static_cast<float>(current+std::clamp(angle-current,-travel,travel));
+    XPLMSetDatavf(taxi_refs.steer_actual.id,&actual,taxi_refs.gear,1);
+    std::array<float,16> power;
+    power.fill(static_cast<float>(control.throttle));
+    XPLMSetDatavf(taxi_refs.throttle.id,power.data(),0,taxi_refs.engine_count);
+    XPLMSetDataf(taxi_refs.left_brake.id,static_cast<float>(control.brake));
+    XPLMSetDataf(taxi_refs.right_brake.id,static_cast<float>(control.brake));
+}
+void release_auto_taxi() {
+    if(taxi_refs.owned) {
+        if(taxi_refs.toliss||taxi_refs.throttle_override.get()==1) {
+            std::array<float,16> idle{};
+            XPLMSetDatavf(taxi_refs.throttle.id,idle.data(),0,taxi_refs.toliss?5:taxi_refs.engine_count);
+        }
+        if(taxi_refs.brake_override.get()==1) {
+            XPLMSetDataf(taxi_refs.left_brake.id,0);
+            XPLMSetDataf(taxi_refs.right_brake.id,0);
+        }
+        if(taxi_refs.toliss&&taxi_refs.steer_override.get()==1)XPLMSetDataf(taxi_refs.steer.id,0);
+        for(const Ref* ref:{&taxi_refs.steer_override,&taxi_refs.brake_override,&taxi_refs.throttle_override})
+            if(ref->id&&ref->get()==1)XPLMSetDatai(ref->id,0);
+    }
+    taxi_refs={};auto_taxi={};taxi_message={};
+}
+bool bind_taxi_controls() {
+    auto& r=taxi_refs;
+    r={};
+    if(aircraft_backend&&std::strcmp(aircraft_backend->id,"toliss")==0)r.parking.bind("AirbusFBW/ParkBrake");
+    r.toliss=r.parking.numeric();
+    r.steer_override.bind(r.toliss?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer");
+    r.brake_override.bind(r.toliss?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes");
+    if(!r.toliss)r.throttle_override.bind("sim/operation/override/override_throttles");
+    for(const Ref* ref:{&r.steer_override,&r.brake_override,&r.throttle_override})
+        if((!r.toliss||ref!=&r.throttle_override)&&(!ref->writable||!(ref->type&xplmType_Int)||ref->get()!=0))return false;
+    r.steer.bind(r.toliss?"AirbusFBW/TillerOvrdValue":"sim/flightmodel2/gear/tire_steer_command_deg");
+    r.steer_actual.bind("sim/flightmodel2/gear/tire_steer_actual_deg");
+    r.left_brake.bind(r.toliss?"AirbusFBW/BrakePedalInputLeft":"sim/cockpit2/controls/left_brake_ratio");
+    r.right_brake.bind(r.toliss?"AirbusFBW/BrakePedalInputRight":"sim/cockpit2/controls/right_brake_ratio");
+    r.throttle.bind(r.toliss?"AirbusFBW/throttle_input":"sim/flightmodel/engine/ENGN_thro_use");
+    if(!r.steer.writable||!(r.steer.type&(r.toliss?xplmType_Float:xplmType_FloatArray))||
+       !(r.steer_actual.type&xplmType_FloatArray)||(!r.toliss&&!r.steer_actual.writable)||
+       !r.throttle.writable||!(r.throttle.type&xplmType_FloatArray))return false;
+    for(const Ref* ref:{&r.left_brake,&r.right_brake})
+        if(!ref->writable||!(ref->type&xplmType_Float))return false;
+    r.steerable.bind("sim/aircraft/overflow/acf_gear_steers");
+    r.gear_z.bind("sim/aircraft/parts/acf_gear_znodef");
+    r.steering_limit.bind("sim/aircraft/gear/acf_nw_steerdeg1");
+    r.engines.bind("sim/aircraft/engine/acf_num_engines");
+    r.running.bind("sim/flightmodel2/engines/engine_is_burning_fuel");
+    r.n1.bind("sim/flightmodel2/engines/N1_percent");
+    r.lever.bind("sim/flightmodel/engine/ENGN_thro");
+    if(!r.toliss) {
+        r.parking.bind("sim/flightmodel/controls/parkbrake");
+        r.parking_valve.bind("sim/cockpit2/controls/park_brake_valve");
+    }
+    r.pilot_axes.bind("sim/joystick/joy_mapped_axis_value");
+    r.pilot_axes_available.bind("sim/joystick/joy_mapped_axis_avail");
+    r.pilot_steering[0].bind("sim/cockpit2/controls/yoke_heading_ratio");
+    r.pilot_steering[1].bind("sim/cockpit2/controls/yoke_heading_ratio_copilot");
+    if(r.toliss) {
+        r.pilot_steering[2].bind("ckpt/tillerComm");
+        r.pilot_steering[3].bind("ckpt/tillerCommFO");
+    }
+    r.replay.bind("sim/time/is_in_replay");
+    r.time_scale.bind("sim/time/sim_speed");
+    r.yaw_rate.bind("sim/flightmodel/position/R");
+    if(!r.engines.numeric()||!r.parking.numeric()||!r.replay.numeric()||!r.time_scale.numeric()||!r.yaw_rate.numeric())return false;
+    r.engine_count=static_cast<int>(r.engines.get());
+    if(r.engine_count<1||r.engine_count>16||(r.toliss&&r.engine_count!=2)||
+       !r.throttle.has(r.toliss?4:r.engine_count-1)||
+       !r.running.numeric(r.engine_count-1)||!r.lever.numeric(r.engine_count-1))return false;
+    double front=std::numeric_limits<double>::infinity(),back=-front;
+    for(int i=0;i<dr("ground").count;++i) {
+        if(value("ground",i)<=0||!r.gear_z.numeric(i)||!r.steerable.numeric(i))continue;
+        const auto z=r.gear_z.get(i);
+        back=std::max(back,z);
+        if((r.toliss||r.steer.has(i))&&r.steer_actual.has(i)&&r.steerable.get(i)>0&&z<front){r.gear=i;front=z;}
+    }
+    r.wheelbase=back-front;
+    r.max_steering=r.toliss?55:std::min(r.steering_limit.get(),60.0);
+    return r.gear>=0&&std::isfinite(r.wheelbase)&&r.wheelbase>1&&r.max_steering>=5;
+}
+bool taxi_data_valid() {
+    if(taxi_refs.owned&&(taxi_refs.steer_override.get()!=1||taxi_refs.brake_override.get()!=1||
+       (!taxi_refs.toliss&&taxi_refs.throttle_override.get()!=1)))return false;
+    return aircraft_position_ready()&&dr("speed").numeric()&&dr("psi").numeric()&&value("ground",taxi_refs.gear)>0&&
+        value("paused")==0&&taxi_refs.replay.get()==0&&taxi_refs.time_scale.get()==1&&
+        std::isfinite(value("speed"))&&value("speed")>=0&&std::isfinite(value("psi"))&&
+        std::isfinite(taxi_refs.yaw_rate.get())&&std::isfinite(taxi_refs.steer_actual.get(taxi_refs.gear));
+}
+constexpr double taxi_idle_lever_limit=.04;
+bool taxi_levers_within(double forward_limit) {
+    for(int i=0;i<taxi_refs.engine_count;++i) {
+        const double lever=taxi_refs.lever.get(i);
+        if(!(lever>=-taxi_idle_lever_limit&&lever<=forward_limit))return false;
+    }
+    return true;
+}
+bool taxi_parking_brake_set() {
+    return taxi_refs.parking.get()>.05||taxi_refs.parking_valve.get()>0;
+}
+bool taxi_pilot_braking() {
+    // X-Plane's mapped left and right toe axes remain independent of brake overrides.
+    return pilot_brake_axis(taxi_refs.pilot_axes,taxi_refs.pilot_axes_available);
+}
+bool taxi_pilot_steering() {
+    constexpr double deadzone=.05;
+    const auto& r=taxi_refs;
+    // Captain/copilot yaw and tiller axes, including separate left/right rudder axes.
+    for(int axis:{3,37,70,73,74,75})
+        if(r.pilot_axes_available.get(axis)>0&&std::abs(r.pilot_axes.get(axis))>deadzone)return true;
+    // Read pilot inputs only. The actual steering angle includes our own commands.
+    return std::any_of(r.pilot_steering.begin(),r.pilot_steering.end(),[](const Ref& input) {
+        return std::abs(input.get())>deadzone;
+    });
+}
+void cancel_auto_taxi_for_steering() {
+    release_auto_taxi();
+    taxi_message={"Manual steering. Auto taxi off.","检测到人工转向，自动滑行已退出。"};
+}
+int taxi_rudder_command(XPLMCommandRef,XPLMCommandPhase phase,void*) {
+    if(phase!=xplm_CommandEnd) {
+        if(btv_handoff)btv_handoff->command_input=true;
+        if(taxi_active())cancel_auto_taxi_for_steering();
+    }
+    return 1;
+}
+void cancel_auto_taxi_for_brake(bool parking) {
+    release_auto_taxi();
+    taxi_message=parking?RouteMessage{"Parking brake set. Auto taxi off.","驻车刹车已设定，自动滑行已关闭。"}:
+        RouteMessage{"Manual braking. Auto taxi off.","已手动刹车，自动滑行已关闭。"};
+}
+int taxi_brake_command(XPLMCommandRef,XPLMCommandPhase phase,void* parking) {
+    if(phase!=xplm_CommandEnd) {
+        if(btv_handoff)btv_handoff->command_input=true;
+        if(taxi_active())cancel_auto_taxi_for_brake(parking!=nullptr);
+        if(btv_form.target||btv_form.loading||btv_form.auto_taxi_armed)
+            disengage_btv({"BTV off. Manual braking.","检测到人工刹车，BTV 已退出。"});
+    }
+    return 1;
+}
+std::optional<double> taxi_peak_n1() {
+    const auto& r=taxi_refs;
+    if(!(r.n1.type&xplmType_FloatArray)||!r.n1.has(r.engine_count-1))return {};
+    bool running=false;double peak=0;
+    for(int i=0;i<r.engine_count;++i) {
+        const double n1=r.n1.get(i,std::numeric_limits<double>::quiet_NaN());
+        const bool burning=r.running.get(i)>0;
+        if(!std::isfinite(n1)||n1<0||(burning&&n1==0))return {};
+        running|=burning;peak=std::max(peak,n1);
+    }
+    if(!running)return {};
+    return peak;
+}
+bool acquire_auto_taxi(double n1,XPLMCommandRef release_parking=nullptr,bool rolling=false) {
+    for(const Ref* ref:{&taxi_refs.steer_override,&taxi_refs.brake_override,&taxi_refs.throttle_override})
+        if(ref->id)XPLMSetDatai(ref->id,1);
+    taxi_refs.owned=true;
+    if(!taxi_data_valid()) {
+        release_auto_taxi();taxi_message={"Unable to take taxi control.","无法接管自动滑行操纵。"};return false;
+    }
+    taxi_message={};
+    taxi_refs.n1_governor.reset(n1);
+    taxi_refs.waiting_for_idle=rolling&&!taxi_levers_within(taxi_idle_lever_limit);
+    if(!rolling)write_taxi_controls({0,0,1,0});
+    if(release_parking) {
+        taxi_refs.parking_release_time=1.5;
+        taxi_message={"Releasing parking brake.","正在解除驻车刹车。"};
+        XPLMCommandOnce(release_parking);
+    }
+    return true;
+}
+void update_btv_taxi_handoff(double dt) {
+    if(!btv_handoff||value("paused")!=0||!std::isfinite(dt)||dt<=0)return;
+    auto& handoff=*btv_handoff;
+    handoff.elapsed+=dt;
+    if(handoff.elapsed>BtvTaxiHandoff::window+1e-6) {
+        disengage_btv({"Auto taxi handoff timed out. Taxi manually.","自动滑行交接超时，请手动滑行。"});return;
+    }
+    const bool command_input=handoff.command_input;
+    handoff.command_input=false;
+    const auto& sensors=handoff.sensors;
+    const double speed=value("speed");
+    if(command_input||dt>.5||!btv_brakes_available(sensors)||btv_manual_braking(sensors)||
+       !(sensors.reverse.get(0)<.05&&sensors.reverse.get(1)<.05)||
+       value("ground",0)<=0||value("ground",1)<=0||value("ground",2)<=0||speed>AutoTaxi::turn_limit) {
+        handoff.ready_since.reset();return;
+    }
+    if(!handoff.controls_bound)handoff.controls_bound=bind_taxi_controls();
+    if(!handoff.controls_bound||taxi_refs.steer_override.get()!=0||!taxi_data_valid()||
+       !taxi_levers_within(BtvTaxiHandoff::lever_limit)||taxi_pilot_steering()) {
+        handoff.ready_since.reset();return;
+    }
+    const auto n1=taxi_peak_n1();
+    if(!n1||*n1>=TaxiN1Governor::limit) {handoff.ready_since.reset();return;}
+    const auto& data=*handoff.airport;
+    const auto position=local(value("lat"),value("lon"),data.lat,data.lon);
+    const auto capture=btv_exit_capture(data,handoff.track,handoff.runway,position,sensors.heading.get());
+    if(!capture) {handoff.ready_since.reset();return;}
+    if(!handoff.ready_since)handoff.ready_since=handoff.elapsed;
+    if(handoff.elapsed-*handoff.ready_since+1e-6<BtvTaxiHandoff::stable_required)return;
+    if(!auto_taxi.arm(capture->track,position,speed,true,capture->metres,true,8.5*kt)) {
+        disengage_btv({"Cannot join the painted exit. Taxi manually.","无法接入出口标线，请手动滑行。"});return;
+    }
+    taxi_refs.airport_data=std::move(handoff.airport);
+    btv_handoff.reset();
+    if(acquire_auto_taxi(*n1,nullptr,true)) {
+        btv_form.error={"BTV complete. Auto taxi engaged.","BTV 完成，已接入自动滑行。"};
+        log("BTV: auto taxi handoff complete");
+    } else {
+        btv_form.error=taxi_message;btv_form.complete=false;
+    }
+}
+std::shared_ptr<const Airport> auto_taxi_airport(const std::string& icao) {
+    if(airport&&airport->icao==icao)return airport;
+    std::optional<IndexEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if(!index_ready) {
+            taxi_message={"Airport index is loading. Try again shortly.","正在加载机场索引，请稍后重试。"};return {};
+        }
+        entry=icao.empty()?nearest_canonical(airport_index,value("lat"),value("lon")):
+            find_airport(unfiltered_airport_index,icao);
+    }
+    if(!entry) {taxi_message={"Airport not found.","找不到机场。"};return {};}
+    if(airport&&airport->icao==entry->icao)return airport;
+    if(advisory_airport&&advisory_airport->icao==entry->icao)return advisory_airport;
+    try {return std::make_shared<Airport>(load_airport(*entry));}
+    catch(const std::exception& e) {
+        log(std::string("Auto taxi airport load failed: ")+e.what());
+        taxi_message={"Could not read airport scenery.","无法读取机场地景。"};return {};
+    }
+}
+void toggle_auto_taxi() {
+    using State=AutoTaxi::State;
+    if(auto_taxi.state==State::holding) {release_auto_taxi();return;}
+    if(taxi_active()) {if(auto_taxi.state==State::driving)auto_taxi.stop();return;}
+    if(btv_handoff)disengage_btv();
+    if(btv_form.target||btv_form.loading) {
+        taxi_message={"Disarm BTV before auto taxi.","请先解除 BTV 预位再开启自动滑行。"};return;
+    }
+    if(!aircraft_position_ready()) {
+        taxi_message={"Current aircraft position is not available.","当前位置尚未可用。"};return;
+    }
+    const auto parsed=parse_route_input(route_query);
+    if(!parsed.error.empty()) {taxi_message={parsed.error,parsed.error_chinese};return;}
+    if(route_tokens(parsed.path).empty()) {
+        taxi_message={"Enter a taxi route first.","请先输入滑行路线。"};return;
+    }
+    auto data=auto_taxi_airport(parsed.icao);
+    if(!data)return;
+    const auto position=local(value("lat"),value("lon"),data->lat,data->lon);
+    const auto draft=make_route_plan(*data,route_query,position);
+    if(!draft) {
+        taxi_message={draft.error,draft.error_chinese};return;
+    }
+    if(!bind_taxi_controls()) {
+        taxi_message={"Taxi controls unavailable or already in use.","自动滑行操纵接口不可用或已被占用。"};return;
+    }
+    if(taxi_pilot_steering()) {
+        taxi_message={"Center the tiller and rudder before auto taxi.","启动自动滑行前，请将前轮转向手轮和方向舵回中。"};return;
+    }
+    bool running=false;
+    for(int i=0;i<taxi_refs.engine_count;++i)running|=taxi_refs.running.get(i)>0;
+    const double speed=value("speed");
+    const bool parked=taxi_parking_brake_set();
+    if(!taxi_data_valid()||speed>2*kt||!running||!taxi_levers_within(taxi_idle_lever_limit)||taxi_pilot_braking()||
+       (!parked&&(taxi_refs.left_brake.get()>.05||taxi_refs.right_brake.get()>.05))) {
+        taxi_message={"Use normal sim speed, engines running, idle thrust and pedals released, below 2 kt.",
+            "请在正常模拟速度下启动发动机、收至慢车、松开刹车踏板，并减速至 2 kt 以下。"};return;
+    }
+    const auto n1=taxi_peak_n1();
+    if(!n1) {
+        taxi_message={"Engine N1 unavailable. Auto taxi cannot start.","无法读取发动机 N1，自动滑行无法启动。"};return;
+    }
+    if(*n1>=TaxiN1Governor::limit) {
+        taxi_message={"Wait until engine N1 is below 35%.","请等待发动机 N1 低于 35%。"};return;
+    }
+    const double heading=value("psi");
+    if(length(position-draft.navigation_points.front())>18) {
+        taxi_message={"Start close to the route origin.","请靠近路线起点。"};return;
+    }
+    const auto marked=match_taxi_centerline_span(*data,draft.navigation_points,draft.ends_at_runway,true);
+    if(marked.size()<2) {
+        taxi_message={"No continuous painted taxiway centerline found.","未找到连续的滑行道实体中心线。"};return;
+    }
+    const auto release_parking=parked?XPLMFindCommand(taxi_refs.toliss?"toliss_airbus/park_brake_release":
+        "sim/flight_controls/park_brake_release"):nullptr;
+    if(parked&&!release_parking) {
+        taxi_message={"Parking brake release command unavailable.","驻车刹车解除指令不可用。"};return;
+    }
+    const auto capture=plan_taxi_capture(*data,marked,position,heading,55);
+    if(!capture) {
+        taxi_message={"No drivable forward join to the painted line.","当前位置无法向前低速接入实体中心线。"};return;
+    }
+    const auto& track=capture->track;
+    const auto capture_end=capture->metres;
+    const auto direction=track[1]-track[0];
+    const double alignment=std::remainder(std::atan2(direction.x,direction.y)*180/pi-heading,360.0);
+    if(std::abs(alignment)>70||!auto_taxi.arm(track,position,speed,true,capture_end,true)) {
+        taxi_message={"Start close to the route origin, facing along the route. Check for tight reversals.",
+            "请靠近路线起点并对准首段方向，同时检查路线是否含急掉头。"};return;
+    }
+    taxi_refs.airport_data=std::move(data);
+    acquire_auto_taxi(*n1,release_parking);
+}
+void update_auto_taxi(double elapsed) {
+    if(!taxi_active())return;
+    if(taxi_pilot_braking()) {
+        cancel_auto_taxi_for_brake(false);return;
+    }
+    if(taxi_pilot_steering()) {
+        cancel_auto_taxi_for_steering();return;
+    }
+    if(taxi_refs.parking_release_time<=0&&taxi_parking_brake_set()) {
+        cancel_auto_taxi_for_brake(true);return;
+    }
+    const bool levers_idle=taxi_levers_within(taxi_idle_lever_limit);
+    // Allow the levers to return to idle after a rolling handoff. Once there,
+    // forward lever movement again counts as a manual takeover.
+    if(levers_idle)taxi_refs.waiting_for_idle=false;
+    if(!taxi_data_valid()||
+       !(levers_idle||(taxi_refs.waiting_for_idle&&taxi_levers_within(BtvTaxiHandoff::lever_limit)))) {
+        release_auto_taxi();
+        taxi_message={"Auto taxi disengaged. Take control.","自动滑行已退出，请接管。"};return;
+    }
+    const auto n1=taxi_peak_n1();
+    if(taxi_refs.parking_release_time>0) {
+        const bool parked=taxi_parking_brake_set();
+        if(!parked)taxi_refs.parking_release_time=0;
+        else taxi_refs.parking_release_time-=std::max(0.0,elapsed);
+        if(parked&&taxi_refs.parking_release_time<=0) {
+            release_auto_taxi();
+            taxi_message={"Parking brake did not release. Auto taxi off.","驻车刹车未解除，自动滑行已关闭。"};
+        }
+        return;
+    }
+    const auto* taxi_airport=taxi_refs.airport_data.get();
+    if(auto_taxi.state==AutoTaxi::State::driving) {
+        if(!n1||*n1>=TaxiN1Governor::limit) {
+            taxi_refs.n1_fault=n1?RouteMessage{"N1 reached 35%.","N1 已达 35%。"}:
+                RouteMessage{"Engine N1 unavailable.","发动机 N1 数据不可用。"};
+            auto_taxi.stop(true);
+        } else if(!taxi_airport)auto_taxi.stop(true);
+    }
+    const auto position=taxi_airport?local(value("lat"),value("lon"),taxi_airport->lat,taxi_airport->lon):Vec2{};
+    auto control=auto_taxi.update(position,value("psi"),taxi_refs.yaw_rate.get(),value("speed"),elapsed,taxi_refs.wheelbase,taxi_refs.max_steering);
+    control.throttle=n1?taxi_refs.n1_governor.constrain(control.throttle,*n1,elapsed):0;
+    write_taxi_controls(control,elapsed);
+    if(!taxi_refs.n1_fault.english.empty()) {
+        const bool holding=auto_taxi.state==AutoTaxi::State::holding;
+        taxi_message={taxi_refs.n1_fault.english+(holding?" Brakes held.":" Braking."),
+            taxi_refs.n1_fault.chinese+(holding?"刹车保持。":"正在制动。")};return;
+    }
+    switch(auto_taxi.state) {
+        case AutoTaxi::State::driving: {
+            const auto speed=std::to_string(static_cast<int>(std::lround(value("speed")/kt)));
+            const auto target=std::to_string(static_cast<int>(std::lround(control.target/kt)));
+            const auto n1_status=" / N1 "+std::to_string(static_cast<int>(std::lround(*n1)))+"%";
+            taxi_message={(auto_taxi.joining()?"Joining taxiway / ":"Auto taxi / ")+speed+" kt / target "+target+" kt"+n1_status,
+                (auto_taxi.joining()?"低速接入滑行道 / 地速 ":"自动滑行 / 地速 ")+speed+" kt / 目标 "+target+" kt"+n1_status};break;
+        }
+        case AutoTaxi::State::stopping:
+            taxi_message={"Auto taxi braking.","自动滑行正在制动。"};break;
+        case AutoTaxi::State::holding:
+            taxi_message=auto_taxi.fault?RouteMessage{"Auto taxi interrupted. Brakes held.","自动滑行已中止，刹车保持。"}:
+                RouteMessage{"Stopped. Brakes held.","飞机已停稳，刹车保持。"};break;
+        case AutoTaxi::State::off: break;
+    }
+}
 double route_text_width(size_t first,size_t last) {
     const auto s=route_query.substr(first,last-first);
     return map_text&&map_font.ready()&&map_font.texture()?map_text_width(s,16):
@@ -2437,55 +3076,139 @@ void clear_route_plan(bool cancel_pending=true) {
     route_plan={};route_quads.clear();
     if(cancel_pending){route_pending_icao.clear();route_pending_query.clear();}
 }
+void disarm_btv_taxi() {
+    if(btv_handoff)disengage_btv({"Auto taxi handoff canceled.","已取消自动滑行交接。"},true);
+    btv_form.auto_taxi_armed=false;
+    btv_form.exit_track.clear();
+}
+void prepare_btv_taxi() {
+    if(!btv_form.auto_taxi_armed||!btv_form.target)return;
+    const auto& data=*btv_form.airport_data;
+    const auto draft=make_route_plan(data,route_query);
+    if(!btv_taxi_route_matches(draft,btv_form.fields)) {
+        disarm_btv_taxi();
+        btv_form.error=!draft.error.empty()?RouteMessage{draft.error,draft.error_chinese}:
+            RouteMessage{"Auto taxi disarmed. Check the taxi route text.","自动滑行已解除预位，请检查输入的滑行路线。"};
+        return;
+    }
+    btv_form.exit_track=btv_exit_track(data,draft,btv_form.runway,*btv_form.target);
+    if(btv_form.exit_track.empty()) {
+        disarm_btv_taxi();
+        btv_form.error={"Auto taxi disarmed. No painted exit join.","自动滑行已解除预位，出口黄线无法接入。"};
+    }
+}
 void update_route_title() {
-    const std::string title="ToLiss OANS - Route Plan ["+(airport?airport->icao:"----")+"]";
-    if(route_window&&route_window_title!=title) {
+    if(!route_window)return;
+    const std::string title=(chinese_menu()?"ToLiss OANS - 滑行路线规划 [":"ToLiss OANS - Route Plan [")+
+        (airport?airport->icao:"----")+"]";
+    if(route_window_title!=title) {
         XPLMSetWindowTitle(route_window,title.c_str());route_window_title=title;
     }
 }
+unsigned popup_mouse_buttons() {
+#ifdef _WIN32
+    return ((GetAsyncKeyState(VK_LBUTTON)&0x8000)?1u:0u) |
+           ((GetAsyncKeyState(VK_RBUTTON)&0x8000)?2u:0u) |
+           ((GetAsyncKeyState(VK_MBUTTON)&0x8000)?4u:0u);
+#else
+    return pressed_mouse_buttons();
+#endif
+}
+unsigned popup_edit_buttons=0;
+void blur_btv_field();
+void blur_route_field() {
+    route_focused=route_dragging=false;
+    route_anchor=route_caret;
+    if(route_window&&XPLMHasKeyboardFocus(route_window))XPLMTakeKeyboardFocus(nullptr);
+}
 void close_route_plan() {
-    route_focused=route_dragging=false;if(route_window)XPLMSetWindowIsVisible(route_window,0);XPLMTakeKeyboardFocus(nullptr);
+    blur_route_field();
+    if(auto_taxi.state==AutoTaxi::State::driving){auto_taxi.stop();return;}
+    if(auto_taxi.state==AutoTaxi::State::stopping)return;
+    if(taxi_active())release_auto_taxi();
+    if(route_window)XPLMSetWindowIsVisible(route_window,0);
 }
 void activate_route_plan(const std::string& query) {
-    auto candidate=make_route_plan(*airport,query);
-    if(!candidate){route_message=candidate.error+(route_plan?" Previous route kept.":"");return;}
+    std::optional<Vec2> position;
+    if(aircraft_position_ready())position=local(value("lat"),value("lon"),airport->lat,airport->lon);
+    auto candidate=make_route_plan(*airport,query,position);
+    if(!candidate) {
+        route_message={std::move(candidate.error),std::move(candidate.error_chinese)};
+        if(route_plan) {
+            route_message.english+=" Previous route kept.";
+            route_message.chinese+="已保留原路线。";
+        }
+        return;
+    }
     route_plan=std::move(candidate);route_quads=route_ribbon(route_plan.points);
-    route_message="ACTIVE "+airport->icao+" / "+std::to_string(int(route_plan.metres+.5))+" m";
+    const auto summary=airport->icao+" / "+std::to_string(int(route_plan.metres+.5));
+    route_message={"ACTIVE "+summary+" m","已应用 "+summary+" 米"};
+    if(route_plan.follows_markings) {
+        route_message.english+=" / Centerline matched";
+        route_message.chinese+=" / 已匹配中心线";
+    }
     log("Route plan "+airport->icao+": "+query+" ("+std::to_string(int(route_plan.metres)) +" m); stands="+route_plan.start_stand+" -> "+route_plan.end_stand);
 }
 void apply_route_plan() {
     route_pending_icao.clear();route_pending_query.clear();
     const auto parsed=parse_route_input(route_query);
-    if(!parsed.error.empty()){route_message=parsed.error;return;}
+    if(!parsed.error.empty()){route_message={parsed.error,parsed.error_chinese};return;}
     if(!parsed.icao.empty()&&(!airport||airport->icao!=parsed.icao||airport_map_loading)) {
         std::optional<IndexEntry> entry;
         {std::lock_guard<std::mutex> lock(db_mutex);
-            if(!index_ready){route_message="Airport index is loading. Try again shortly.";return;}
+            if(!index_ready){route_message={"Airport index is loading. Try again shortly.","正在加载机场索引，请稍后重试。"};return;}
             entry=find_airport(airport_index,parsed.icao);
         }
-        if(!entry){route_message="Airport not found: "+parsed.icao;return;}
+        if(!entry){route_message={"Airport not found: "+parsed.icao,"找不到机场："+parsed.icao};return;}
         manual_airport=true;airport_position_pending=false;
         request_airport(*entry);route_pending_icao=parsed.icao;route_pending_query=route_query;
-        route_message="LOADING "+parsed.icao+" / route will apply automatically.";return;
+        route_message={"LOADING "+parsed.icao+" / route will apply automatically.",
+            "正在加载 "+parsed.icao+"，完成后将自动应用路线。"};return;
     }
-    if(!airport||airport_map_loading){route_message="Wait for an airport map or include [ICAO].";return;}
+    if(!airport||airport_map_loading){route_message={"Wait for an airport map or include [ICAO].",
+        "请等待机场地图加载，或在路线中加入 [ICAO]。"};return;}
     activate_route_plan(route_query);
 }
 void open_route_plan() {
     if(!route_window)return;
+    blur_route_field();
+    blur_btv_field();
     update_route_title();
-    release_input();XPLMSetWindowIsVisible(route_window,1);XPLMTakeKeyboardFocus(route_window);
-    route_focused=true;route_dragging=false;route_caret=route_anchor=route_query.size();route_scroll_to_caret();
+    XPLMSetWindowIsVisible(route_window,1);
+    XPLMBringWindowToFront(route_window);
 }
 void route_draw(XPLMWindowID w,void*) {
     update_route_title();
     DrawingState drawing_state(graphics,restore_graphics);
     int l,t,r,b;XPLMGetWindowGeometry(w,&l,&t,&r,&b);
     const float bg[]={.035f,.05f,.065f},fill[]={.08f,.1f,.12f};rect(l,b,r,t,bg);
-    auto button=[&](Box box,const std::string& label,bool focus=false) {
+    const bool chinese=chinese_menu();
+    auto label=[&](int x,int y,const std::string& value,const float* color,int width,int size) {
+        if(value.empty())return;
+        if(!chinese) {
+            text(x,y,value,color,width,size);
+            return;
+        }
+        // The simulator's proportional UI font supports Chinese. The B612
+        // atlas used for the map and ASCII route input only covers ASCII.
+        auto shown=value;
+        auto measure=[](const std::string& s){return XPLMMeasureString(xplmFont_Proportional,s.c_str(),static_cast<int>(s.size()));};
+        if(measure(shown)>width) {
+            const auto available=width-measure("...");
+            size_t end=shown.size();
+            do {
+                do {--end;} while(end&&(static_cast<unsigned char>(shown[end])&0xc0)==0x80);
+                shown.resize(end);
+            } while(end&&measure(shown)>available);
+            shown+="...";
+        }
+        float rgb[]={color[0],color[1],color[2]};
+        XPLMDrawString(rgb,x,y,shown.c_str(),nullptr,xplmFont_Proportional);
+    };
+    auto button=[&](Box box,const std::string& caption,bool focus=false) {
         rect(l+box.l,b+box.b,l+box.r,b+box.t,focus?cyan:white);
         rect(l+box.l+1,b+box.b+1,l+box.r-1,b+box.t-1,fill);
-        text(l+box.l+8,b+box.b+11,label,focus?cyan:white,box.r-box.l-16,16);
+        label(l+int(box.l)+8,b+int(box.b)+11,caption,focus?cyan:white,int(box.r-box.l)-16,16);
     };
     button(route_field,"",route_focused);
     route_scroll_to_caret();
@@ -2504,21 +3227,33 @@ void route_draw(XPLMWindowID w,void*) {
         const double caret_x=x+route_text_width(route_first,route_caret);
         line({caret_x,y-2},{caret_x,y+17},cyan);
     }
-    button(route_apply,"Apply / Enter");button(route_clear,"Clear route");button(route_close,"Close");
-    text(l+20,b+64,route_message,route_plan?green:amber,600,14);
-    text(l+20,b+42,"Separators: space  -  ,  ;  /    |    Ctrl+A / Ctrl+V",white,600,14);
-    text(l+20,b+21,"[ZUCK] 608-P2-E8-D-E11-RW20L   /   ... 143 [ZUUU]",cyan,600,14);
+    button(route_apply,chinese?"应用到 ND":"Show on ND");
+    button(route_clear,chinese?"清除路线":"Clear route");
+    using State=AutoTaxi::State;
+    const bool holding=auto_taxi.state==State::holding;
+    const char* taxi_label=holding?(chinese?"解除刹车":"Release brakes"):
+        taxi_active()?(chinese?"停止自动滑行":"Stop auto taxi"):(chinese?"自动滑行":"Auto taxi");
+    button(route_auto_taxi,taxi_label,taxi_active());
+    button(route_close,chinese?"关闭":"Close");
+    const bool taxi_status=!taxi_message.english.empty();
+    label(l+20,b+64,route_message.text(chinese),route_plan?green:amber,600,14);
+    if(taxi_status)label(l+20,b+42,taxi_message.text(chinese),taxi_active()?cyan:amber,600,14);
+    else label(l+20,b+42,chinese?"分隔符　空格  -  ,  ;  /  >　　Ctrl+A 全选 / Ctrl+V 粘贴":
+        "Separators: space  -  ,  ;  /    |    Ctrl+A / Ctrl+V",white,600,14);
+    label(l+20,b+21,chinese?"PPOS = 当前位置　示例：[ZBXH] PPOS-D-A-RW04":
+        "PPOS = current position   |   Example: [ZBXH] PPOS-D-A-RW04",cyan,600,14);
 }
 void route_key_input(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key,void*,int losing) {
-    if(losing){route_focused=route_dragging=false;return;}
-    if(!enabled||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
+    if(losing){route_focused=route_dragging=false;route_anchor=route_caret;return;}
+    if(!enabled||!route_focused||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
     if(key==27){close_route_plan();return;}
     if(key==13){apply_route_plan();return;}
     auto append=[&](const std::string& text) {
-        route_erase_selection();
+        bool changed=route_erase_selection();
         for(unsigned char c:text)if(c>=32&&c<127&&route_query.size()<512) {
-            route_query.insert(route_caret,1,char(c));++route_caret;
+            route_query.insert(route_caret,1,char(c));++route_caret;changed=true;
         }
+        if(changed)disarm_btv_taxi();
         route_anchor=route_caret;route_scroll_to_caret();
     };
     const bool shift=(flags&xplm_ShiftFlag)!=0;
@@ -2554,10 +3289,12 @@ void route_key_input(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key
         return;
     }
     if(key==8||virtual_key==XPLM_VK_DELETE) {
+        const auto previous_size=route_query.size();
         if(!route_erase_selection()) {
             if(key==8&&route_caret>0)route_query.erase(--route_caret,1);
             else if(virtual_key==XPLM_VK_DELETE&&route_caret<route_query.size())route_query.erase(route_caret,1);
         }
+        if(route_query.size()!=previous_size)disarm_btv_taxi();
         route_anchor=route_caret;route_scroll_to_caret();return;
     }
     if(key>=32&&key<127)append(std::string(1,key));
@@ -2572,19 +3309,254 @@ int route_click(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
             route_caret=route_position_at(std::clamp(p.x,route_field.l+8,route_field.r-8));
             route_scroll_to_caret();
         }
-        if(action==xplm_MouseUp)route_dragging=false;
+        if(action==xplm_MouseUp) {
+            route_dragging=false;
+            if(route_focused)popup_edit_buttons=popup_mouse_buttons();
+        }
         return 1;
     }
-    route_dragging=false;
-    if(route_close.contains(p))close_route_plan();
-    else {
-        XPLMTakeKeyboardFocus(w);route_focused=true;
-        if(route_field.contains(p)) {
-            route_scroll_to_caret();route_caret=route_anchor=route_position_at(p.x);route_dragging=true;
-        }
+    if(route_field.contains(p)) {
+        if(input_owner>=0)release_input();
+        XPLMTakeKeyboardFocus(w);
+        popup_edit_buttons=popup_mouse_buttons();
+        route_focused=route_dragging=true;
+        route_caret=route_anchor=route_position_at(p.x);
+        route_scroll_to_caret();
+    } else {
+        blur_route_field();
+        blur_btv_field();
+        if(route_close.contains(p))close_route_plan();
         if(route_apply.contains(p))apply_route_plan();
-        if(route_clear.contains(p)){clear_route_plan();route_query.clear();route_caret=route_anchor=route_first=0;route_message="Route cleared.";}
+        if(route_auto_taxi.contains(p))toggle_auto_taxi();
+        if(route_clear.contains(p)) {
+            clear_route_plan();route_query.clear();route_caret=route_anchor=route_first=0;
+            disarm_btv_taxi();
+            if(!taxi_active())taxi_message={};
+            route_message={"Route cleared.","已清除路线。"};
+        }
     }
+    return 1;
+}
+constexpr std::array<Box,3> btv_fields{{{188,182,420,214},{188,134,420,166},{188,86,420,118}}};
+constexpr Box btv_arm_button{20,16,156,50},btv_taxi_arm_button{164,16,320,50},btv_close_button{328,16,420,50};
+
+void blur_btv_field() {
+    btv_form.focused=btv_form.replace=false;
+    if(btv_window&&XPLMHasKeyboardFocus(btv_window))XPLMTakeKeyboardFocus(nullptr);
+}
+void update_popup_edit_focus() {
+    if(!route_focused&&!btv_form.focused)return;
+    const unsigned buttons=popup_mouse_buttons();
+    // XPLM only delivers mouse callbacks inside our windows. An unhandled press
+    // belongs to the simulator, the window decoration or another application.
+    const bool other_click=(buttons&~popup_edit_buttons)!=0;
+    popup_edit_buttons=buttons;
+    if(route_focused&&(other_click||!XPLMGetWindowIsVisible(route_window)))blur_route_field();
+    if(btv_form.focused&&(other_click||!XPLMGetWindowIsVisible(btv_window)))blur_btv_field();
+}
+int popup_right_click(XPLMWindowID,int,int,XPLMMouseStatus action,void*) {
+    if(action==xplm_MouseDown) {
+        blur_route_field();
+        blur_btv_field();
+    }
+    return 1;
+}
+void close_btv_window() {
+    blur_btv_field();
+    if(btv_window)XPLMSetWindowIsVisible(btv_window,0);
+}
+void focus_btv_field(size_t field) {
+    btv_form.selected=field;
+    btv_form.replace=false;
+    if(input_owner>=0)release_input();
+    XPLMTakeKeyboardFocus(btv_window);
+    btv_form.focused=true;
+}
+void open_btv_window() {
+    if(!btv_window)return;
+    blur_route_field();
+    blur_btv_field();
+    XPLMSetWindowIsVisible(btv_window,1);
+    XPLMBringWindowToFront(btv_window);
+}
+void resolve_btv_target(const std::shared_ptr<const Airport>& airport_data) {
+    const auto& data=*airport_data;
+    const auto runway=std::find_if(data.runways.begin(),data.runways.end(),[&](const auto& end) {
+        return end.name==btv_form.fields[1];
+    });
+    if(runway==data.runways.end()) {
+        btv_form.error={"Runway not found at this airport.","该机场没有这条跑道。"};
+        return;
+    }
+    const auto result=btv_exit_target(data,*runway,btv_form.fields[2]);
+    switch(result.match) {
+        case BtvExitMatch::found:
+            if(!bind_btv_controls()||!aircraft_position_ready()) {
+                disengage_btv({"ToLiss brake or flight data unavailable.","ToLiss 刹车接口或飞行数据不可用。"});return;
+            }
+            if(!btv_brakes_available()||btv_manual_braking()) {
+                disengage_btv({"Release brakes and set autobrake OFF.","请松开刹车并关闭机模自动刹车。"});return;
+            }
+            if(btv_refs.replay.get()!=0||btv_refs.time_scale.get()!=1||btv_go_around(false)||
+               value("ground",0)>0||value("ground",1)>0||value("ground",2)>0) {
+                disengage_btv({"Arm BTV in the air at normal sim speed.","请在空中以正常模拟速度预位 BTV。"});return;
+            }
+            btv_form.runway=*runway;btv_form.airport_origin={data.lat,data.lon};btv_form.rollout={};
+            btv_form.airport_data=airport_data;
+            btv_form.target=result.target;
+            prepare_btv_taxi();
+            log("BTV armed: "+data.icao+" "+runway->name+" "+btv_form.fields[2]+"; target station "+
+                std::to_string(result.target.station)+" m");
+            break;
+        case BtvExitMatch::missing:btv_form.error={"Exit not found for this runway direction.","该跑道方向找不到这个出口。"};break;
+        case BtvExitMatch::ambiguous:btv_form.error={"Multiple exits share this taxiway name.","该滑行道名称对应多个出口。"};break;
+    }
+}
+void collect_btv_airport() {
+    decltype(pending_btv_airport) result;
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        result=std::move(pending_btv_airport);
+        pending_btv_airport.reset();
+    }
+    if(!result||result->first!=btv_request_id)return;
+    btv_form.loading=false;
+    if(result->second)resolve_btv_target(result->second);
+    else btv_form.error={"Could not read airport scenery.","无法读取机场地景。"};
+}
+void toggle_btv_arm() {
+    btv_form.error={};
+    btv_form.complete=false;
+    if(btv_form.target||btv_form.loading||btv_handoff) {disengage_btv();return;}
+    const auto& [icao,runway,exit]=btv_form.fields;
+    const auto runway_number=std::string_view(runway).substr(0,2);
+    if(icao.size()!=4) {
+        btv_form.error={"Enter a four-character airport ICAO code.","请输入四位机场 ICAO 代码。"};
+    } else if(runway.size()<2||runway[0]<'0'||runway[0]>'9'||runway[1]<'0'||runway[1]>'9'||
+              runway_number<"01"||runway_number>"36"||
+              (runway.size()==3&&std::string_view("LCR").find(runway[2])==std::string_view::npos)) {
+        btv_form.error={"Enter a runway from 01 to 36, e.g. 02L.","请输入 01 至 36 的跑道号，例如 02L。"};
+    } else if(exit.empty()) {
+        btv_form.error={"Enter an exit taxiway.","请输入退出滑行道。"};
+    } else if(airport&&airport->icao==icao) {
+        resolve_btv_target(airport);
+    } else {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if(!index_ready)btv_form.error={"Airport index is loading. Try again shortly.","正在加载机场索引，请稍后重试。"};
+        else if(auto entry=find_airport(unfiltered_airport_index,icao)) {
+            btv_airport_request.emplace(++btv_request_id,std::move(*entry));
+            btv_form.loading=true;
+            db_cv.notify_one();
+        } else btv_form.error={"Airport not found.","找不到机场。"};
+    }
+}
+void toggle_btv_taxi_arm() {
+    btv_form.error={};
+    btv_form.complete=false;
+    if(btv_form.auto_taxi_armed||btv_handoff) {disarm_btv_taxi();return;}
+    if(!btv_taxi_input_matches(route_query,btv_form.fields)) {
+        btv_form.error={"Enter a taxi route matching the airport, runway and exit.","请输入机场、跑道及出口一致的滑行路线。"};
+    } else if(!btv_form.target&&(value("ground",0)>0||value("ground",1)>0||value("ground",2)>0)) {
+        btv_form.error={"Arm the BTV handoff before landing.","请在落地前为 BTV 交接预位。"};
+    } else {
+        btv_form.auto_taxi_armed=true;
+        prepare_btv_taxi();
+    }
+}
+void btv_draw(XPLMWindowID w,void*) {
+    DrawingState drawing_state(graphics,restore_graphics);
+    int l,t,r,b;XPLMGetWindowGeometry(w,&l,&t,&r,&b);
+    const float bg[]={.035f,.05f,.065f},fill[]={.08f,.1f,.12f},selection[]={.08f,.32f,.45f};
+    rect(l,b,r,t,bg);
+    const bool chinese=chinese_menu();
+    auto label=[&](int x,int y,const char* caption,const float* color) {
+        float rgb[]={color[0],color[1],color[2]};
+        XPLMDrawString(rgb,l+x,b+y,caption,nullptr,xplmFont_Proportional);
+    };
+    auto control=[&](Box box,const char* caption,const float* color,bool selected=false) {
+        rect(l+box.l,b+box.b,l+box.r,b+box.t,color);
+        rect(l+box.l+1,b+box.b+1,l+box.r-1,b+box.t-1,selected?selection:fill);
+        label(int(box.l)+8,int(box.b)+11,caption,color);
+    };
+    const char* labels[]={chinese?"机场 ICAO":"Airport ICAO",chinese?"进近跑道":"Approach runway",
+                          chinese?"退出滑行道":"Exit taxiway"};
+    for(size_t i=0;i<btv_fields.size();++i) {
+        const auto& box=btv_fields[i];
+        const bool focused=btv_form.focused&&btv_form.selected==i;
+        const bool selected=focused&&btv_form.replace;
+        const auto caption=btv_form.fields[i]+(focused&&!selected?" |":"");
+        label(20,int(box.b)+11,labels[i],white);
+        control(box,caption.c_str(),focused?cyan:white,selected);
+    }
+    const bool armed=btv_form.target.has_value();
+    const char* arm_label=armed?(chinese?"解除 BTV 预位":"Disarm BTV"):
+        btv_form.loading?(chinese?"取消预位":"Cancel"):(chinese?"BTV 预位":"Arm BTV");
+    control(btv_arm_button,arm_label,armed?green:white);
+    const char* taxi_arm_label=btv_handoff?(chinese?"取消交接":"Cancel Handoff"):
+        btv_form.auto_taxi_armed?(chinese?"解除自动滑行预位":"Disarm Auto Taxi"):(chinese?"自动滑行预位":"Arm Auto Taxi");
+    control(btv_taxi_arm_button,taxi_arm_label,btv_handoff?amber:btv_form.auto_taxi_armed?green:white);
+    control(btv_close_button,chinese?"关闭":"Close",white);
+    const auto& error=btv_form.error.text(chinese);
+    if(btv_handoff)label(20,64,chinese?"等待交接  10 秒内连续满足条件 2 秒":"Waiting for handoff  /  2 s clear within 10 s",cyan);
+    else if(!error.empty())label(20,64,error.c_str(),btv_form.complete?green:amber);
+    else if(btv_form.loading)label(20,64,chinese?"正在查找跑道出口…":"Finding runway exit…",cyan);
+    else if(btv_form.waiting_for_position)label(20,64,chinese?"BTV 已预位，等待机载位置恢复":"BTV armed. Waiting for aircraft position.",amber);
+    else if(armed) {
+        const auto speed=std::to_string(btv_exit_speed_knots),lead=std::to_string(btv_exit_lead_metres);
+        const bool braking=btv_form.rollout.state==BtvRollout::State::braking;
+        const std::string phase=braking?(chinese?"制动中":"Braking"):(chinese?"已预位":"Armed");
+        auto caption=phase+(chinese?"  出口前 "+lead+" 米达到 "+speed+" kt":
+            "  "+speed+" kt at "+lead+" m before exit");
+        if(btv_form.auto_taxi_armed&&!btv_form.exit_track.empty())caption+=chinese?"  → 自动滑行":"  → Auto taxi";
+        label(20,64,caption.c_str(),green);
+    }
+}
+void btv_key(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key,void*,int losing) {
+    if(losing) {btv_form.focused=btv_form.replace=false;return;}
+    if(!enabled||!btv_form.focused||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
+    if(key==27) {close_btv_window();return;}
+    if(key==9) {
+        const auto count=btv_fields.size();
+        focus_btv_field((btv_form.selected+((flags&xplm_ShiftFlag)?count-1:1))%count);
+        return;
+    }
+    if(flags&xplm_ControlFlag) {
+        if(virtual_key==XPLM_VK_A)btv_form.replace=true;
+        return;
+    }
+    auto& field=btv_form.fields[btv_form.selected];
+    const auto previous=field;
+    const unsigned char c=static_cast<unsigned char>(key);
+    if(key==8||virtual_key==XPLM_VK_DELETE) {
+        if(btv_form.replace)field.clear();
+        else if(!field.empty())field.pop_back();
+    } else if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+              (c=='-'&&btv_form.selected==2)) {
+        constexpr size_t limits[]={4,3,16};
+        if(btv_form.replace)field.clear();
+        if(field.size()<limits[btv_form.selected])field+=static_cast<char>(std::toupper(c));
+    } else return;
+    btv_form.replace=false;
+    if(field!=previous)disengage_btv();
+}
+int btv_click(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
+    if(!enabled)return 1;
+    if(action!=xplm_MouseDown) {
+        if(action==xplm_MouseUp&&btv_form.focused)popup_edit_buttons=popup_mouse_buttons();
+        return 1;
+    }
+    int l,t,r,b;XPLMGetWindowGeometry(w,&l,&t,&r,&b);
+    const Vec2 p{double(x-l),double(y-b)};
+    for(size_t i=0;i<btv_fields.size();++i)if(btv_fields[i].contains(p)) {
+        popup_edit_buttons=popup_mouse_buttons();
+        focus_btv_field(i);
+        return 1;
+    }
+    blur_route_field();
+    blur_btv_field();
+    if(btv_arm_button.contains(p))toggle_btv_arm();
+    else if(btv_taxi_arm_button.contains(p))toggle_btv_taxi_arm();
+    else if(btv_close_button.contains(p))close_btv_window();
     return 1;
 }
 GLuint about_texture=0;
@@ -2661,6 +3633,7 @@ void menu_action(void*,void* item) {
         case 18:views[1].follow=true;break;
         case 19:toggle_test_window();break;
         case 30:open_route_plan();break;
+        case 43:open_btv_window();break;
         case 23:if(about_window) {XPLMSetWindowIsVisible(about_window,1);XPLMTakeKeyboardFocus(about_window);}break;
         case 20:case 21:case 22:case 24:case 25:case 26:case 27:case 28:case 29:case 31:case 32:case 33:case 34:case 35:case 36:case 37:case 38:case 39:case 40:case 41:case 42: {
             release_input();
@@ -2750,10 +3723,14 @@ void create_ui() {
     about_window=XPLMCreateWindowEx(&w);
     if(about_window) {XPLMSetWindowTitle(about_window,"ToLiss OANS - About");XPLMSetWindowResizingLimits(about_window,about_width,about_height,about_width,about_height);}
     w.left=left+120;w.top=top-100;w.right=w.left+640;w.bottom=w.top-200;
-    w.drawWindowFunc=route_draw;w.handleMouseClickFunc=route_click;w.handleRightClickFunc=route_click;
+    w.drawWindowFunc=route_draw;w.handleMouseClickFunc=route_click;w.handleRightClickFunc=popup_right_click;
     w.handleKeyFunc=route_key_input;w.handleMouseWheelFunc=nullptr;
     route_window=XPLMCreateWindowEx(&w);
     if(route_window){update_route_title();XPLMSetWindowResizingLimits(route_window,640,200,640,200);}
+    w.right=w.left+440;w.bottom=w.top-232;
+    w.drawWindowFunc=btv_draw;w.handleMouseClickFunc=btv_click;w.handleRightClickFunc=popup_right_click;w.handleKeyFunc=btv_key;
+    btv_window=XPLMCreateWindowEx(&w);
+    if(btv_window){XPLMSetWindowTitle(btv_window,"ToLiss OANS - BTV");XPLMSetWindowResizingLimits(btv_window,440,232,440,232);}
     menu_item=XPLMAppendMenuItem(XPLMFindPluginsMenu(),"ToLiss OANS",nullptr,0);
     menu=XPLMCreateMenu("ToLiss OANS",XPLMFindPluginsMenu(),menu_item,menu_action,nullptr);
     const char* labels[]={"Popup OANS","Toggle captain ND map","Toggle FO ND map","Toggle ND calibration pattern","Write interface / click report","Reload config and aircraft profile","","Return to nearest airport",
@@ -2772,6 +3749,29 @@ void create_ui() {
     auto test_token=reinterpret_cast<void*>(static_cast<std::intptr_t>(19));
     auto test_command=XPLMCreateCommand("toliss_oans/test","Open runway advisory test window");
     XPLMRegisterCommandHandler(test_command,command,1,test_token);commands.push_back({test_command,19});
+    for(const char* name:{"sim/flight_controls/left_brake","sim/flight_controls/right_brake",
+        "sim/flight_controls/brakes_regular","sim/flight_controls/brakes_max",
+        "sim/flight_controls/brakes_toggle_regular","sim/flight_controls/brakes_toggle_max",
+        "sim/flight_controls/park_brake_set","sim/flight_controls/park_brake_toggle",
+        "sim/flight_controls/park_brake_valve_close","sim/flight_controls/park_brake_valve_toggle"}) {
+        if(const auto ref=XPLMFindCommand(name)) {
+            void* token=std::strstr(name,"park_brake")?static_cast<void*>(&taxi_refs):nullptr;
+            XPLMRegisterCommandHandler(ref,taxi_brake_command,1,token);
+            taxi_brake_commands.push_back({ref,token});
+        }
+    }
+    for(const char* name:{"toliss_airbus/park_brake_set","toliss_airbus/park_brake_toggle","toliss_airbus/park_brake_hold"}) {
+        if(const auto ref=XPLMFindCommand(name)) {
+            XPLMRegisterCommandHandler(ref,taxi_brake_command,1,&taxi_refs);
+            taxi_brake_commands.push_back({ref,&taxi_refs});
+        }
+    }
+    for(const char* name:{"sim/flight_controls/rudder_lft","sim/flight_controls/rudder_rgt"}) {
+        if(const auto ref=XPLMFindCommand(name)) {
+            XPLMRegisterCommandHandler(ref,taxi_rudder_command,1,nullptr);
+            taxi_rudder_commands.push_back(ref);
+        }
+    }
     std::map<std::string,XPLMMenuID> parents{{"root",menu}};
     for(const auto& entry:menu_layout) {
         const auto parent=parents.at(entry.parent);
@@ -2784,6 +3784,9 @@ void create_ui() {
             parents.emplace(entry.id,child);submenus.push_back(child);
         } else menu_bindings.at(entry.action)={parent,index};
     }
+    const auto& btv_menu=menu_bindings.at(43);
+    if(btv_menu.menu&&btv_menu.index>=0)
+        XPLMEnableMenuItem(btv_menu.menu,btv_menu.index,0);
     update_stand_names();
     update_cursor_menu();
     update_language_menu();
@@ -2801,14 +3804,23 @@ float tick(float elapsed,float,int,void*) {
     try {
         heartbeat=XPLMGetElapsedTime();
         if(!enabled) {traffic_targets.clear();return .1f;}
+        update_popup_edit_focus();
         if(blocked_a350()) {
             log("A350 detected (A359/A35K); disabling plugin");
             XPLMDisablePlugin(XPLMGetMyID());
             return .1f;
         }
+        if(btv_form.loading)collect_btv_airport();
         if(heartbeat>=bind_at) {bind_at=heartbeat+5;bind_refs();}
         if(heartbeat>=traffic_sample_at) {traffic_sample_at=heartbeat+.1;refresh_tcas_targets();}
         if(!aircraft_ok&&heartbeat>=model_check_at) {model_check_at=heartbeat+5;inspect_model();}
+        if(aircraft_ok&&ff767_nd()&&!ff767_draw_registered) {
+            // FF's avionics writes the lit panel in the gauges phase too.
+            // Register after its datarefs appear, as in the verified live probe.
+            if(draw_registered)XPLMUnregisterDrawCallback(gauge_draw,xplm_Phase_Gauges,0,nullptr);
+            ff767_draw_registered=draw_registered=XPLMRegisterDrawCallback(gauge_draw,xplm_Phase_Gauges,0,nullptr)!=0;
+            display_log("FF767 lit-panel callback registered="+std::to_string(draw_registered));
+        }
         if(aircraft_report_pending)diagnostics();
         log_display_state();
         fms_port.set_light_mode(config.with_light);
@@ -2919,7 +3931,8 @@ float tick(float elapsed,float,int,void*) {
             err=std::move(worker_error);worker_error.clear();}
         if(!err.empty()) {status="AIRPORT DATA ERROR: "+err;log(status);}
         if(!route_pending_icao.empty()&&(!err.empty()||last_requested!=route_pending_icao)) {
-            route_message=err.empty()?"Airport selection changed. Apply the route again.":"Airport load failed: "+err;
+            route_message=err.empty()?RouteMessage{"Airport selection changed. Apply the route again.","所选机场已更改，请重新应用路线。"}:
+                RouteMessage{"Airport load failed: "+err,"机场数据加载失败，请查看日志。"};
             route_pending_icao.clear();route_pending_query.clear();
         }
         if(advisory_test.pending&&(!err.empty()||last_requested!=advisory_test.requested_airport)) {
@@ -2928,7 +3941,7 @@ float tick(float elapsed,float,int,void*) {
         if(loaded&&loaded->icao!=last_requested) {log("Discarded superseded airport load: "+loaded->icao);loaded.reset();}
         if(loaded) {
             airport_map_loading=false;
-            clear_route_plan(false);route_message="Airport changed. Apply a route for the current airport.";
+            clear_route_plan(false);route_message={"Airport changed. Apply a route for the current airport.","机场已更改，请为当前机场应用路线。"};
             status="AIRPORT LOADED";airport=std::move(loaded);a350_map=std::move(loaded_map);runway_index=-1;
             if(manual_airport&&!advisory_test.active&&!advisory_test.pending)
                 plan_airport_selection.consult(airport->icao);
@@ -2992,15 +4005,23 @@ float tick(float elapsed,float,int,void*) {
             surface_sample_at=heartbeat+.5;
             current_surface=surface_tracker.update(*airport,local(value("lat"),value("lon"),airport->lat,airport->lon),value("psi"),heartbeat,config.simple_stand_names);
         }
+        update_btv_taxi_handoff(elapsed);
+        update_btv(elapsed);
+        update_auto_taxi(elapsed);
         if(mouse_window) {int l,tp,r,b;XPLMGetScreenBoundsGlobal(&l,&tp,&r,&b);XPLMSetWindowGeometry(mouse_window,l,tp,r,b);}
-    } catch(const std::exception& e) {status="FLIGHT LOOP ERROR";log(e.what());}
+    } catch(const std::exception& e) {
+        if(taxi_active())release_auto_taxi();
+        if(btv_form.target||btv_form.loading||btv_handoff)
+            disengage_btv({"BTV off. Flight loop error.","BTV 已退出，控制循环发生错误。"});
+        status="FLIGHT LOOP ERROR";log(e.what());
+    }
     return -1;
 }
 void cleanup() {
     landing_airport_pending=false;landing_airport_locked=false;oans_ecam_phase=0;
     mk_was_airborne=false;
     OANS_TRACE_SCOPE();
-    enabled=false;fms_port.clear(true);release_input();finish_worker();
+    enabled=false;release_auto_taxi();disengage_btv();fms_port.clear(true);release_input();finish_worker();
     traffic_targets.clear();
     a350_map.reset();pending_map.reset();a350_ui.reset();map_font.release();
     for(auto& texture:map_textures)texture.release();
@@ -3012,12 +4033,20 @@ void cleanup() {
     loop_registered=false;
     if(draw_registered)XPLMUnregisterDrawCallback(gauge_draw,xplm_Phase_Gauges,0,nullptr);
     draw_registered=false;
+    ff767_draw_registered=false;
     for(const auto& c:commands)XPLMUnregisterCommandHandler(c.first,command,1,reinterpret_cast<void*>(static_cast<std::intptr_t>(c.second)));
     commands.clear();
+    for(const auto& [ref,token]:taxi_brake_commands)XPLMUnregisterCommandHandler(ref,taxi_brake_command,1,token);
+    taxi_brake_commands.clear();
+    for(const auto ref:taxi_rudder_commands)XPLMUnregisterCommandHandler(ref,taxi_rudder_command,1,nullptr);
+    taxi_rudder_commands.clear();
     if(mouse_window)XPLMDestroyWindow(mouse_window);
     mouse_window=nullptr;
     if(route_window)XPLMDestroyWindow(route_window);
     route_window=nullptr;route_window_title.clear();route_focused=false;clear_route_plan();
+    if(btv_window)XPLMDestroyWindow(btv_window);
+    btv_window=nullptr;btv_form={};
+    btv_airport_request.reset();pending_btv_airport.reset();
     about_release();
     if(about_window)XPLMDestroyWindow(about_window);
     about_window=nullptr;
@@ -3102,7 +4131,7 @@ PLUGIN_API int XPluginStart(char* name,char* signature,char* description) {
 }
 PLUGIN_API void XPluginStop() {{OANS_TRACE_SCOPE();cleanup();OANS_TRACE("Plugin shutdown complete");}detail::shutdown();}
 PLUGIN_API int XPluginEnable() {OANS_TRACE_SCOPE();if(blocked_a350()){log("A350 detected (A359/A35K); plugin enable blocked");return 0;}enabled=true;return 1;}
-PLUGIN_API void XPluginDisable() {OANS_TRACE_SCOPE();enabled=false;traffic_targets.clear();runway_advisory.reset();stop_advisory_test();if(test_window)close_test_window();if(route_window)close_route_plan();route_pending_icao.clear();route_pending_query.clear();fms_port.clear(true);release_input();status="PLUGIN DISABLED";}
+PLUGIN_API void XPluginDisable() {OANS_TRACE_SCOPE();enabled=false;release_auto_taxi();disengage_btv();traffic_targets.clear();runway_advisory.reset();stop_advisory_test();if(test_window)close_test_window();if(route_window)close_route_plan();close_btv_window();btv_form={};route_pending_icao.clear();route_pending_query.clear();fms_port.clear(true);release_input();status="PLUGIN DISABLED";}
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID from,int message,void* param) {
     OANS_TRACE_SCOPE();OANS_TRACE("SDK message from="+std::to_string(from)+" message="+std::to_string(message)+" param="+std::to_string(reinterpret_cast<std::intptr_t>(param)));
     (void)from;
@@ -3113,8 +4142,9 @@ PLUGIN_API void XPluginReceiveMessage(XPLMPluginID from,int message,void* param)
     }
     if(message==XPLM_MSG_AIRPORT_LOADED||
        ((message==XPLM_MSG_PLANE_LOADED||message==XPLM_MSG_PLANE_UNLOADED)&&reinterpret_cast<std::intptr_t>(param)==0)) {
-        stop_advisory_test();if(test_window)close_test_window();
+        release_auto_taxi();stop_advisory_test();if(test_window)close_test_window();
         clear_route_plan();if(route_window)close_route_plan();
+        disengage_btv();close_btv_window();btv_form={};
         plan_airport_selection.reset();last_plan_context=false;
         nearest_airport();first_oans_open=true;
         runway_advisory.reset();advisory_airport.reset();advisory_choose_at=0;
@@ -3126,6 +4156,7 @@ PLUGIN_API void XPluginReceiveMessage(XPLMPluginID from,int message,void* param)
     }
     if(message==XPLM_MSG_PLANE_UNLOADED&&reinterpret_cast<std::intptr_t>(param)==0) {
         oans_ecam_phase=0;
+        ff767_draw_registered=false;
         mk_was_airborne=false;
         mk_range_control.reset();
         oans_arc[0]=oans_arc[1]=false;

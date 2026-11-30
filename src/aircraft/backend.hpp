@@ -31,6 +31,7 @@ struct Backend {
     bool (*advisory_available)(const DataAccess&,int,bool);
     const double* (*uv)(const DataAccess&,int,bool);
     double (*brightness)(const DataAccess&,int,bool);
+    const double (*(*nd_corners)(const DataAccess&,int))[3]=nullptr;
 };
 // Only implemented families are registered. ICAO alone does not identify a vendor.
 const Backend* detect();
