@@ -49,10 +49,13 @@ I
 100 45 1 0 0.25 1 1 0 17 29.99 120.01 0 0 0 0 0 0 35 30.0125 120.01 0 0 0 0 0 0
 1201 30.0 120.02 both 1
 1201 30.001 120.02 both 2
+1201 30.002 120.02 both 5
 1202 1 2 twoway taxiway A1
+1202 2 5 twoway taxiway TOUT
 120 A1 Painted centerline
 111 30.0 120.02 60
-115 30.001 120.02
+111 30.001 120.02 60
+115 30.002 120.02
 1300 30.001 120.001 90 gate jets A1
 1301 C airline
 1300 30.001 120.002 90 gate jets A2
@@ -120,6 +123,8 @@ try {
     Invoke-IsolatedHost 'auto-taxi'
     Invoke-IsolatedHost 'auto-taxi-toliss'
     Invoke-IsolatedHost 'btv'
+    Invoke-IsolatedHost 'zoom'
+    Invoke-IsolatedHost 'zoom-zibo'
     if(Test-Path -LiteralPath $dsfCache){Remove-Item -LiteralPath $dsfCache}
     Invoke-IsolatedHost
     if ($LASTEXITCODE -ne 0) { throw 'Native plugin lifecycle tests failed' }

@@ -83,6 +83,7 @@ struct UiModel {
 UiFrame nd_controls(const UiState& s,const UiModel& m);
 void show_context(UiState& s,Vec2 at,Vec2 world);
 bool zoom(UiState& s,bool closer);
+void reset_zoom(UiState& s);
 void set_magknight_ranges(UiState& s,bool enabled);
 // Reused by ND and diagnostic popup. One search per edit/open, never per draw.
 void search_airports(UiState& s,const std::vector<IndexEntry>& index,double lat,double lon);

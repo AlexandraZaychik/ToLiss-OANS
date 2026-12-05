@@ -59,6 +59,17 @@ public:
 
     bool joining() const {return state==State::driving&&progress_<capture_end_;}
 
+    template<typename IsOnPavement>
+    bool track_on_pavement(IsOnPavement on_pavement) const {
+        if(legs_.empty())return false;
+        for(const auto& leg:legs_) {
+            const auto samples=std::max(1,int(std::ceil(leg.length/2)));
+            for(int i=0;i<=samples;++i)
+                if(!on_pavement(leg.start+leg.dir*(leg.length*i/samples)))return false;
+        }
+        return true;
+    }
+
     bool arm(const std::vector<Vec2>& route,Vec2 position,double speed,bool follows_markings=false,double capture_end=0,
         bool preserve_track=false,double capture_speed=4*kt) {
         *this={};

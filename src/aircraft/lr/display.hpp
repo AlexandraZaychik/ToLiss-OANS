@@ -49,9 +49,9 @@ inline bool advisory_available(const DataAccess& d,int side,bool pfd) {
     const int index=pfd?::profile::current.pfd_brightness[side] : ::profile::current.nd_brightness[side];
     return d.numeric("bright",index)&&brightness(d,side,pfd)>=.01;
 }
-inline const char* overlay_blocked(const DataAccess& d,int side,bool test) {
+inline const char* overlay_blocked(const DataAccess& d,int side,bool test,bool ignore_range=false) {
     if(!display_on(d,side))return "LR ND OFF / WARMUP / SELF TEST";
-    if(std::abs(d.value(key("range",side),0,-1)-10)>.01)return "SET PHYSICAL ND RANGE TO 10";
+    if(!ignore_range&&std::abs(d.value(key("range",side),0,-1)-10)>.01)return "SET PHYSICAL ND RANGE TO 10";
     const int mode=nd_mode(d,side);
     if(!test&&(mode<2||mode>4))return "SELECT NAV / ARC / PLAN";
     if(d.value(key("swap",side),0,0)!=0||d.value(key("ecam",side),0,0)!=0)return "DISPLAY SWITCHING ACTIVE";

@@ -109,7 +109,7 @@ int mode(const DataAccess& d, int side) {
     return d.value(key, 0, -1) == 3 ? 4 : 3;
 }
 
-const char* blocked(const DataAccess& d, int side, bool test) {
+const char* blocked(const DataAccess& d, int side, bool test, bool) {
     if (!ready(d)) return "FLIGHTFACTOR 767 DISPLAY INTERFACE UNAVAILABLE";
     if (test) return "";
     if (!position(d, side)) return "FLIGHTFACTOR 767 DISPLAY OFF OR HEADING INVALID";
@@ -265,6 +265,16 @@ void diagnostics(std::ostream& out, const DataAccess& d) {
 }
 }
 
+aircraft::NdRangeSelector range_selector(int side) {
+    if(has_fpds)return {side?"ff_range1":"ff_range0",5};
+    return {side?"ff_range_7641":"ff_range_7640",6};
+}
+
+bool minimum_nd_range(const aircraft::DataAccess& d,int side) {
+    const char* key=range_selector(side).key;
+    return d.numeric(key,0)&&d.value(key,0,-1)==0;
+}
+
 const aircraft::Backend& backend() {
     static const aircraft::Backend value{
         "ff767", "FlightFactor", {
@@ -272,11 +282,13 @@ const aircraft::Backend& backend() {
             {"ff_mode0", "1-sim/ndpanel/1/hsiModeRotary"}, {"ff_mode1", "1-sim/ndpanel/2/hsiModeRotary"},
             {"ff_mode_fpds0", "1-sim/efis/ctrlPanel/1/hsiModeRotary"}, {"ff_mode_fpds1", "1-sim/efis/ctrlPanel/2/hsiModeRotary"},
             {"ff_mode_7640", "1-sim/ckpt/cptHsiModeSwitch/anim"}, {"ff_mode_7641", "1-sim/ckpt/foHsiModeSwitch/anim"},
+            {"ff_range0", "1-sim/ndpanel/1/hsiRangeRotary"}, {"ff_range1", "1-sim/ndpanel/2/hsiRangeRotary"},
+            {"ff_range_7640", "1-sim/ckpt/cptHsiRangeSwitch/anim"}, {"ff_range_7641", "1-sim/ckpt/foHsiRangeSwitch/anim"},
             {"ff_heading_flag0", "757Avionics/irs/mag_hdg_cpt_flag"}, {"ff_heading_flag1", "757Avionics/irs/mag_hdg_fo_flag"},
             {"ff_bus", "sim/cockpit2/electrical/bus_volts"}, {"ff_avionics", "sim/cockpit/electrical/avionics_on"}
         }, matches, ready, diagnostics, load_profile, make_fms, mode, position, powered, blocked,
         [](const DataAccess&, int, bool) { return false; }, uv,
-        [](const DataAccess&, int, bool) { return 1.0; }, corners
+        [](const DataAccess&, int, bool) { return 1.0; }, corners,false,range_selector
     };
     return value;
 }

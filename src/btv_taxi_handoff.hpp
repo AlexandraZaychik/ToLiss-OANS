@@ -26,7 +26,7 @@ inline std::vector<Vec2> btv_exit_track(const Airport& airport,const RoutePlan& 
     if(std::abs(start.x-exit)>25||std::abs(start.y)>runway.width*.5+5)return {};
     const auto lead=runway.start+axis*std::max(0.0,exit-55);
     if(runway.station(lead).x<start.x-5)navigation.insert(navigation.begin(),lead);
-    auto track=match_taxi_centerline_span(airport,navigation,plan.ends_at_runway,true);
+    auto track=match_taxi_centerline_span(airport,navigation,plan.ends_at_runway);
     if(track.size()<2)return {};
     const auto entry=runway.station(track.front());
     // The matched paint may already be starting to diverge from the runway.

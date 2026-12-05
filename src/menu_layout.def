@@ -1,5 +1,5 @@
 // Developer menu order. Edit with scripts/menu-arrange.ps1, then rebuild the plugin.
-// OANS_MENU(stable_id, parent_id, label, action_id); action 0 creates a submenu.
+// OANS_MENU(stable_id, parent_id, label, action_id); 0 creates a submenu, -1 a separator.
 OANS_MENU(map_window, root, "Popup OANS", 1)
 OANS_MENU(extra_features, root, "Extra Features", 0)
 OANS_MENU(route_plan, extra_features, "Taxi Route Planner", 30)
@@ -16,7 +16,13 @@ OANS_MENU(stand_name, settings, "Stand name", 0)
 OANS_MENU(stand_simple, stand_name, "Simple", 20)
 OANS_MENU(stand_complex, stand_name, "Complex", 21)
 OANS_MENU(status_bar, settings, "Show Current Position", 22)
-OANS_MENU(scale_button, settings, "Use Zoom Buttons", 42)
+OANS_MENU(zoom_mode, settings, "Zoom Mode", 0)
+OANS_MENU(zoom_buttons, zoom_mode, "Buttons", 42)
+OANS_MENU(zoom_wheel, zoom_mode, "Mouse Wheel", 44)
+OANS_MENU(zoom_separator, zoom_mode, "────────", -1)
+OANS_MENU(zoom_keep_switch, zoom_mode, "Keep OANS Button", 46)
+OANS_MENU(zoom_wheel_only, zoom_mode, "Mouse Wheel (OANS Only)", 45)
+OANS_MENU(zoom_wheel_all, zoom_mode, "Mouse Wheel (All Ranges)", 47)
 OANS_MENU(cursor, settings, "Cursor Style", 0)
 OANS_MENU(cursor_pink_vertical, cursor, "Pink - Vertical", 24)
 OANS_MENU(cursor_pink_horizontal, cursor, "Pink - Horizontal", 25)

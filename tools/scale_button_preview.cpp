@@ -1,6 +1,8 @@
 // Offline WGL preview of the ACTUAL plugin draw_map/render_rect functions.
 // The simulator API is supplied by the GL-enabled test SDK; no simulator UI.
 #include "../src/plugin.cpp"
+#include "../src/aircraft/magknight/backend.hpp"
+#include "../src/aircraft/toliss/backend.hpp"
 #include <iostream>
 namespace {
 struct PreviewGL {
@@ -31,15 +33,20 @@ int main(int argc,char** argv) {
         enabled=true;
         const auto project=plugin_dir;plugin_dir=out/"config-fixture";std::filesystem::create_directories(plugin_dir);
         {std::ofstream ini(plugin_dir/"config.ini");ini<<"stus_bar=1\n";}
-        read_config();require(!config.scale_button,"Scale buttons must default off in old config");
-        menu_action(nullptr,reinterpret_cast<void*>(42));require(config.scale_button,"Menu enables scale buttons");
-        read_config();require(config.scale_button&&config.status_bar,"Enabled setting survives reload without changing status bar");
-        menu_action(nullptr,reinterpret_cast<void*>(42));read_config();require(!config.scale_button,"Disabled setting survives reload");
+        read_config();require(config.zoom_mode==ZoomMode::wheel_only,"Default is wheel only");
+        {std::ofstream ini(plugin_dir/"config.ini",std::ios::app);ini<<"scale_button=1\n";}
+        read_config();require(config.zoom_mode==ZoomMode::buttons,"Legacy enabled scale buttons are preserved");
+        for(int i=0;i<3;++i) {
+            menu_action(nullptr,reinterpret_cast<void*>(static_cast<std::intptr_t>(zoom_menu_actions[i])));
+            read_config();
+            require(static_cast<int>(config.zoom_mode)==i&&config.status_bar,"Each zoom choice survives reload without changing status bar");
+        }
         plugin_dir=project;
         XPLMCreateWindow_t params{};params.structSize=sizeof params;params.left=0;params.bottom=0;params.right=624;params.top=750;
         auto test_window=XPLMCreateWindowEx(&params);
-        for(bool buttons:{false,true})for(bool bar:{false,true})for(auto panel:{Panel::closed,Panel::map_data,Panel::airport,Panel::status}) {
-            config.scale_button=buttons;config.status_bar=bar;
+        for(auto mode:{ZoomMode::buttons,ZoomMode::wheel,ZoomMode::wheel_only})for(bool bar:{false,true})for(auto panel:{Panel::closed,Panel::map_data,Panel::airport,Panel::status}) {
+            config.zoom_mode=mode;config.status_bar=bar;
+            const bool buttons=mode==ZoomMode::buttons;
             auto& state=views[2];state={};state.panel=panel;state.range_nm=1;
             auto frame=nd_controls(state,ui_model());int count=0;
             for(const auto& control:frame.controls)if(control.action==UiAction::zoom_in||control.action==UiAction::zoom_out) {
@@ -47,7 +54,7 @@ int main(int argc,char** argv) {
                 require(bar?(box.r<=600&&box.l>500&&box.t<=stus_bar_height):(box.l<96&&box.b>=110),"Scale button placement");
                 Vec2 at{(box.l+box.r)*.5,(box.b+box.t)*.5};require(frame.hit(at)->action==control.action,"Scale buttons own their hit targets");
                 pointer(2,at,at,xplm_MouseDown);pointer(2,at,at,xplm_MouseUp);
-                require(state.range_nm==(control.action==UiAction::zoom_in?.5:2),"Actual mouse click changes range, including status row");state.range_nm=1;
+                require(state.range_nm==(control.action==UiAction::zoom_in?.5:2.5),"Actual mouse click changes range, including status row");state.range_nm=1;
             }
             require(count==(buttons?2:0),"Scale controls only visible when enabled");
             popup_wheel(test_window,312,362,0,1,nullptr);require(state.range_nm==(buttons?1:.5),"Wheel zoom is exclusive with buttons");
@@ -56,6 +63,60 @@ int main(int argc,char** argv) {
             popup_wheel(test_window,212,bar?124:92,0,-1,nullptr);require(state.airport_first>0,"Dropdown wheel scrolling remains available in either mode");
         }
         XPLMDestroyWindow(test_window);config={};
+        bind_refs(false);
+        aircraft_backend=&toliss::backend();aircraft_ok=profile_ok=true;
+        for(const auto& binding:aircraft_backend->bindings)refs[binding.first].bind(binding.second.c_str());
+        click_inverse[0]=Homography{{1./600,0,0,0,-1./600,1,0,0,1}};
+        click_inverse[1]=Homography{{1./600,0,-1,0,-1./600,1,0,0,1}};
+        oans_box={500,30,590,52};
+        for(int side=0;side<2;++side) {
+            const auto suffix=std::to_string(side);
+            XPLMSetDatai(dr("mode"+suffix).id,3);
+            XPLMSetDatai(dr("range"+suffix).id,1);
+            XPLMSetDatai(dr("map"+suffix).id,1);
+        }
+        const auto wheel=[](int side,int clicks) {return overlay_wheel(nullptr,side*600+300,300,0,clicks,nullptr);};
+        first_oans_open=false;
+        require(!wheel(0,1)&&!nd_on[0],"Wheel only waits for minimum physical ND range");
+        XPLMSetDatai(dr("range0").id,0);XPLMSetDatai(dr("range1").id,0);
+        require(!wheel(0,-1)&&!nd_on[0],"Wheel out leaves the native ND active");
+        require(!oans_switch_visible(0)&&!overlay_click(nullptr,550,40,xplm_MouseDown,nullptr),"Hidden switch has no hit target");
+        require(wheel(0,1)&&nd_on[0]&&!nd_on[1]&&views[0].range_nm==2.5,"Minimum range opens only the ND under the mouse");
+        require(wheel(0,1)&&views[0].range_nm==1,"Wheel zooms the active OANS");
+        require(wheel(0,-2)&&nd_on[0]&&views[0].range_nm==2.5,"A wheel event reaches the outermost scale before allowing exit");
+        require(wheel(0,-1)&&!nd_on[0],"A further wheel detent returns to the native ND");
+        require(wheel(1,1)&&nd_on[1]&&!nd_on[0],"FO can enter independently");
+        nd_on[1]=0;
+        for(auto mode:{ZoomMode::buttons,ZoomMode::wheel}) {
+            config.zoom_mode=mode;
+            require(oans_switch_visible(0)&&!wheel(0,1)&&!nd_on[0],"Switch modes require opening OANS first");
+            overlay_click(nullptr,550,40,xplm_MouseDown,nullptr);
+            overlay_click(nullptr,550,40,xplm_MouseUp,nullptr);
+            require(nd_on[0],"Visible switch opens OANS");
+            require(wheel(0,1)&&views[0].range_nm==(mode==ZoomMode::buttons?2.5:1),"Only wheel mode zooms an open map by wheel");
+            nd_on[0]=0;reset_zoom(views[0]);
+        }
+        config={};aircraft_backend=&magknight::backend();
+        for(const auto& binding:aircraft_backend->bindings)refs[binding.first].bind(binding.second.c_str());
+        int on_ground[]={1,1,1};
+        XPLMSetDatavi(dr("ground").id,on_ground,0,3);
+        int nav_selected=1;
+        XPLMSetDatavi(dr("mk_nav").id,&nav_selected,0,1);
+        XPLMSetDatai(dr("mk_irs").id,1);XPLMSetDatai(dr("mk_brightness").id,5);
+        XPLMSetDatai(dr("mode0").id,2);
+        XPLMSetDataf(dr("range0").id,5);XPLMSetDatai(dr("mk_range_selector").id,1);
+        set_magknight_ranges(views[0],true);
+        require(!wheel(0,1)&&!nd_on[0],"Magknight 5 NM detent is above minimum");
+        XPLMSetDataf(dr("range0").id,2.5);XPLMSetDatai(dr("mk_range_selector").id,0);
+        update_magknight_range();
+        require(!nd_on[0]&&wheel(0,1)&&nd_on[0]==2&&views[0].range_nm==5,"Magknight minimum detent and wheel open full OANS");
+        require(wheel(0,-1)&&!nd_on[0],"Magknight wheel exits at the outermost range");
+        update_magknight_range();
+        require(!nd_on[0],"Magknight wheel exit stays closed at physical minimum");
+        set_magknight_ranges(views[0],false);
+        aircraft_backend=nullptr;aircraft_ok=profile_ok=false;config={};
+        for(auto& projection:click_inverse)projection.reset();
+        std::cout<<"PASS cockpit wheel entry, exit, side isolation and switch behavior\n";
         std::cout<<"PASS saved setting, default, all panel/status layouts, square hit targets, actual clicks, wheel exclusivity and dropdown scrolling\n";
         std::vector<IndexEntry> index;
         for(const auto& f:scenery_files(sim_dir)){auto rows=scan_index(f);index.insert(index.end(),rows.begin(),rows.end());}
@@ -77,7 +138,7 @@ int main(int argc,char** argv) {
         glViewport(0,0,1200,1200);glMatrixMode(GL_PROJECTION);glLoadIdentity();glOrtho(0,1200,0,1200,-1,1);glMatrixMode(GL_MODELVIEW);glLoadIdentity();
         current_surface=surface_name(*airport,own,heading);
         if(current_surface.empty())throw std::runtime_error("Empty current surface");
-        config.scale_button=true;
+        config.zoom_mode=ZoomMode::buttons;
         for(int mode:{3})for(bool status:{false,true}) {
             XPLMSetDatai(dr("mode0").id,mode);config.status_bar=status;
             view.panel=Panel::closed;const auto closed=transform(0);

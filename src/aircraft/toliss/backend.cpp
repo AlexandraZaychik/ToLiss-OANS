@@ -68,8 +68,8 @@ double brightness(const DataAccess& d,int side,bool pfd) {
 bool switched(const DataAccess& d,int side) {
     return d.value("swap"+std::to_string(side),0,0)!=0||d.value("ecamSwap",0,0)!=0;
 }
-const char* overlay_blocked(const DataAccess& d,int side,bool test) {
-    if(d.value("range"+std::to_string(side),0,99)!=0)return "SET PHYSICAL ND RANGE TO 10";
+const char* overlay_blocked(const DataAccess& d,int side,bool test,bool ignore_range) {
+    if(!ignore_range&&d.value("range"+std::to_string(side),0,99)!=0)return "SET PHYSICAL ND RANGE TO 10";
     const int mode=nd_mode(d,side);
     if(!test&&(mode<2||mode>4))return "SELECT NAV / ARC / PLAN";
     if(d.value("map"+std::to_string(side),0,0)<.5)return "AIRCRAFT MAP UNAVAILABLE";
@@ -105,7 +105,8 @@ const aircraft::Backend& backend() {
             {"swap0","AirbusFBW/PFDNDToggleCapt"},{"swap1","AirbusFBW/PFDNDToggleCo"},
             {"ecamSwap","AirbusFBW/ECAMNDSwitching"}
         },matches,ready,diagnostics,load_for_aircraft,make_fms,nd_mode,position_ready,powered,
-        overlay_blocked,advisory_available,uv,brightness
+        overlay_blocked,advisory_available,uv,brightness,nullptr,false,
+        [](int side)->aircraft::NdRangeSelector {return {side?"range1":"range0",5};}
     };
     return value;
 }

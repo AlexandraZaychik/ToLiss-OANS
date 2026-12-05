@@ -69,9 +69,34 @@ int main(){try{
     scenario("route/disconnected-input");
     verify(!make_route_plan(route,"512 L1 A1 RW02L"),"named edges must connect in given order");
     scenario("route/projected-stand-oneway");
+    auto paint_join=[](Airport& airport,Vec2 from,Vec2 vertex,Vec2 to) {
+        const auto a=from-vertex,b=to-vertex;
+        const auto enter=vertex+a*(40/length(a)),exit=vertex+b*(40/length(b));
+        std::vector<Vec2> points;
+        for(int i=0;i<=40;++i) {
+            const auto t=i/40.0,v=1-t;
+            points.push_back(enter*(v*v)+vertex*(2*v*t)+exit*(t*t));
+        }
+        airport.markings.push_back({60,std::move(points)});
+    };
     Airport p;p.nodes={{1,{0,0}},{2,{100,0}},{3,{200,100}}};p.edges={{1,2,false,false,"C"},{2,3,false,true,"T1"}};p.stands={{{170,30},0,"25"}};
-    r=make_route_plan(p,"C T1 25");verify(bool(r)&&length(r.points[r.points.size()-2]-Vec2{150,50})<1e-9,"stand joins interior edge at perpendicular projection");
+    paint_join(p,p.nodes.at(1),p.nodes.at(2),p.nodes.at(3));
+    r=make_route_plan(p,"C T1 25");verify(bool(r)&&length(r.navigation_points[r.navigation_points.size()-2]-Vec2{150,50})<1e-9,"stand joins interior edge at perpendicular projection");
     verify(!make_route_plan(p,"25 T1 C")&&p.nodes.size()==3&&p.edges.size()==2,"reverse partial one-way is rejected without mutating geometry");
+
+    scenario("route/adjacent-painted-turns");
+    const std::vector<Vec2> first_turn={{0,30},{20,8},{34,0},{42,0}};
+    const std::vector<Vec2> offset_turn={{12,0},{20,-1},{34,-8},{54,-30}};
+    const std::vector<Vec2> crossing_turn={{15,-18},{38,0},{54,15}};
+    const std::vector<Vec2> connected_turn={{34,0},{45,0},{54,-1},{64,-9}};
+    const std::vector<Vec2> separated_turn={{48,0},{54,-1},{64,-9}};
+    verify(!adjacent_taxi_turns_join(first_turn,offset_turn,{0,0},{54,0}),
+        "two turns cannot use overlapping but offset painted approaches");
+    verify(!adjacent_taxi_turns_join(first_turn,crossing_turn,{0,0},{54,0}),
+        "paint crossing the approach is not a tangent connection");
+    verify(adjacent_taxi_turns_join(first_turn,connected_turn,{0,0},{54,0})&&
+        adjacent_taxi_turns_join(first_turn,separated_turn,{0,0},{54,0}),
+        "turns can share the same paint or have a straight leg between them");
 
     scenario("route/current-position-start");
     r=make_route_plan(route,"[ZTST] ppos-L1-A-A1-RW02L",Vec2{60,8});
@@ -83,6 +108,65 @@ int main(){try{
     verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L").error=="Current aircraft position is not available yet.","PPOS rejects unavailable position");
     verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L",Vec2{60,151}).error=="Current position is too far from taxiway L1.","PPOS rejects a taxiway too far away");
     verify(make_route_plan(route,"L1-PPOS",Vec2{60,8}).error=="PPOS can only be the first route item.","PPOS is reserved for the start of a route");
+    const auto departure=make_route_plan(route,"[ZTST] ppos ... rw02l",Vec2{60,8},true);
+    verify(departure.expanded_input=="[ZTST] PPOS L1 A A1 RW02L"&&
+        make_route_plan(route,departure.expanded_input,Vec2{60,8}),"planning fills the missing taxiways with an applicable route");
+    const auto partial=make_route_plan(route,"512 L1...A1 RW02L",std::nullopt,true);
+    verify(partial.expanded_input=="512 L1 A A1 RW02L","planning keeps explicitly supplied stands, taxiways and runway");
+    verify(!make_route_plan(p,"PPOS ... C",Vec2{150,50},true)&&
+        !make_route_plan(route,"PPOS ... RW02L",Vec2{60,8}),"planning respects one-way edges and requires the Plan action");
+    Airport entries;
+    entries.runways={{"02L","20R",{0,0},{0,500},45}};
+    entries.nodes={{1,{80,300}},{2,{45,300}},{3,{0,300}},{4,{45,20}},{5,{0,20}}};
+    entries.edges={{1,2,false,true,"LINK"},{2,3,false,true,"FAR"},
+        {2,4,false,true,"PAR"},{4,5,false,true,"END"}};
+    paint_join(entries,entries.nodes.at(1),entries.nodes.at(2),entries.nodes.at(4));
+    paint_join(entries,entries.nodes.at(2),entries.nodes.at(4),entries.nodes.at(5));
+    const auto near_threshold=make_route_plan(entries,"PPOS ... RW02L",Vec2{80,300},true);
+    verify(near_threshold.expanded_input=="PPOS LINK PAR END RW02L",
+        "planning prefers the entry at the named runway end over a shorter taxi");
+    const auto specified=make_route_plan(entries,"PPOS LINK FAR RW02L",Vec2{80,300});
+    verify(specified&&specified.navigation_points.back().y==300,"an explicitly named runway entry stays on the requested taxiway");
+    std::swap(entries.edges.back().a,entries.edges.back().b);
+    const auto reachable=make_route_plan(entries,"PPOS ... RW02L",Vec2{80,300},true);
+    verify(reachable.expanded_input=="PPOS LINK FAR RW02L","planning uses a farther entry when a one-way edge blocks the closest one");
+    std::swap(entries.edges.back().a,entries.edges.back().b);
+    entries.nodes.at(4).y=95;
+    entries.edges.back().oneway=false;
+    entries.markings.pop_back();
+    paint_join(entries,entries.nodes.at(2),entries.nodes.at(4),entries.nodes.at(5));
+    const auto normal_entry=make_route_plan(entries,"PPOS ... RW02L",Vec2{80,300},true);
+    verify(normal_entry.expanded_input=="PPOS LINK FAR RW02L",
+        "planning prefers an ordinary entry over a closer, two-way suspected rapid exit");
+    verify(make_route_plan(entries,"PPOS LINK PAR END RW02L",Vec2{80,300})&&
+        suspected_rapid_exit(entries.runways,entries.nodes.at(4),entries.nodes.at(5)),
+        "a manually specified suspected rapid exit remains available in the legal direction");
+    std::swap(entries.edges[1].a,entries.edges[1].b);
+    const auto rapid_fallback=make_route_plan(entries,"PPOS ... RW02L",Vec2{80,300},true);
+    verify(rapid_fallback.expanded_input=="PPOS LINK PAR END RW02L",
+        "planning can use a suspected rapid exit when no ordinary route is reachable");
+
+    scenario("route/prefer-long-straight");
+    Airport straights;
+    straights.nodes={{1,{-100,0}},{2,{0,0}},{3,{300,0}},{4,{400,0}}};
+    straights.edges={{1,2,false,true,"START"},{3,4,false,true,"END"}};
+    auto add_branch=[&](const char* name,std::initializer_list<Vec2> points) {
+        int previous=2;
+        for(Vec2 point:points) {
+            const int next=static_cast<int>(straights.nodes.size())+1;
+            straights.nodes.emplace(next,point);
+            straights.edges.push_back({previous,next,false,true,name});
+            previous=next;
+        }
+        straights.edges.push_back({previous,3,false,true,name});
+    };
+    add_branch("SHORT",{{40,0},{60,20},{80,0},{100,0},{120,20},{140,0},{160,0},{180,20},{200,0}});
+    add_branch("LONG",{{30,0},{30,40},{270,40},{270,0}});
+    const auto shorter=make_route_plan(straights,"START SHORT END");
+    const auto straighter=make_route_plan(straights,"START LONG END");
+    const auto preferred=make_route_plan(straights,"START ... END",std::nullopt,true);
+    verify(shorter&&straighter&&shorter.metres<straighter.metres&&
+        preferred.expanded_input=="START LONG END","a longer straight leg can outweigh a small distance saving with repeated turns");
 
     scenario("route/painted-centerline");
     std::istringstream apt_paint("1 0 0 0 TEST Test\n"
@@ -100,6 +184,9 @@ int main(){try{
         split_paint[0].points[11].y<0&&split_paint[1].points[1].y>0,"split paint controls belong to separate spans without spurious loops");
     Airport curved;curved.icao="ZTST";curved.nodes={{1,{0,0}},{2,{0,100}},{3,{100,100}}};
     curved.edges={{1,2,false,true,"A"},{2,3,false,true,"B"}};
+    curved.markings={{1,{{0,0},{0,100},{100,100}}}};
+    verify(!make_route_plan(curved,"A-B")&&!make_route_plan(curved,"A ... B",std::nullopt,true),
+        "a shared node and a painted right angle cannot authorize a taxiway change");
     std::vector<Vec2> centerline{{0,0},{0,75}};
     for(int i=1;i<=12;++i) {
         const double t=i/12.0;
@@ -123,15 +210,76 @@ int main(){try{
     verify(r&&r.follows_markings&&r.points.size()>8&&r.points.front().y==-400&&r.points.back().x==400,
         "local corners still match when the long approaches have no paint");
 
+    scenario("route/wide-painted-junction");
+    Airport wide;
+    const Vec2 direction{std::sqrt(.75),-.5};
+    wide.nodes={{1,{0,-170}},{2,{0,-70}},{3,{0,0}},{4,direction*65},{5,direction*170}};
+    wide.edges={{1,2,false,true,"F"},{2,3,false,true,"F"},
+        {3,4,false,true,"P2"},{4,5,false,true,"P2"}};
+    std::vector<Vec2> wide_paint{{0,-170}};
+    for(int i=0;i<=24;++i) {
+        const double t=i/24.0,v=1-t;
+        wide_paint.push_back(Vec2{0,-65}*(v*v)+direction*(65*t*t));
+    }
+    wide_paint.push_back(direction*170);
+    wide.markings={{60,wide_paint}};
+    const auto wide_position=wide.nodes.at(1);
+    const auto wide_draft=make_route_plan(wide,"PPOS F ... P2",wide_position,true);
+    const auto wide_route=make_route_plan(wide,wide_draft.expanded_input,wide_position);
+    verify(wide_draft.expanded_input=="PPOS F P2"&&wide_route&&wide_route.follows_markings&&
+        wide_route.metres<260&&std::all_of(wide_route.points.begin(),wide_route.points.end(),
+            [](Vec2 p){return length(p)>16;}),"a wide connector bypasses the shared graph node in both Plan and Apply");
+    wide.markings={{60,{{0,-170},{0,0},direction*170}}};
+    verify(!make_route_plan(wide,"PPOS F P2",wide_position),
+        "a large search window cannot authorize a painted hard corner");
+
+    scenario("route/graph-chord-at-painted-bend");
+    Airport bend;
+    std::vector<Vec2> bend_paint{{0,0}};
+    for(int degrees=6;degrees<=36;degrees+=6) {
+        const double heading=degrees*pi/180;
+        bend_paint.push_back(bend_paint.back()-Vec2{std::cos(heading),std::sin(heading)}*6);
+    }
+    std::reverse(bend_paint.begin(),bend_paint.end());
+    bend_paint.push_back({80,0});
+    bend.nodes={{1,bend_paint.front()},{2,{0,0}},{3,bend_paint.back()}};
+    bend.edges={{1,2,false,false,"K1"},{2,3,false,false,"K"}};
+    bend.markings={{60,bend_paint}};
+    const auto bend_position=bend.nodes.at(1);
+    const auto bend_draft=make_route_plan(bend,"PPOS ... K",bend_position,true);
+    verify(bend_draft.expanded_input=="PPOS K1 K"&&make_route_plan(bend,bend_draft.expanded_input,bend_position),
+        "a continuous painted bend is usable when its tangent differs from the graph chord");
+    bend.markings={{60,{bend.nodes.at(1),bend.nodes.at(2),bend.nodes.at(3)}}};
+    verify(!make_route_plan(bend,"PPOS K1 K",bend_position),
+        "the same graph chord cannot authorize a hard corner in the paint");
+
+    scenario("route/paint-crossing-and-offset-seam");
+    Airport crossing;
+    crossing.markings={{60,{{-55,0},{0,0}}},{60,{{0,.3},{55,.3}}},
+        {60,{{0,-55},{0,55}}}};
+    const std::vector<Vec2> across{{-55,0},{55,.3}};
+    const auto seam=match_taxi_centerline_span(crossing,across,false);
+    verify(seam.size()>=2&&seam.front().x<-50&&seam.back().x>50,
+        "a slightly offset tangent continuation remains connected");
+    bool forward=true;
+    for(size_t i=1;i<seam.size();++i) {
+        const auto d=seam[i]-seam[i-1];
+        forward&=d.x>0&&std::abs(d.y)<.12*d.x;
+    }
+    verify(forward,"a sub-metre paint seam does not add a lateral steering step");
+    verify(match_taxi_centerline_span(crossing,{{-55,0},{0,0},{0,55}},false).empty()&&
+        match_taxi_centerline_span(crossing,{{0,55},{0,0},{-55,0}},false).empty(),
+        "perpendicular paint cannot provide a turn even when an endpoint lies on the crossing");
+
     scenario("route/strict-wide-painted-loop");
     const std::vector<Vec2> circuit{{0,0},{0,100},{100,100},{100,0},{0,0}};
     curved.markings={{60,circuit}};
-    const auto marked=match_taxi_centerline_span(curved,circuit,false,true);
+    const auto marked=match_taxi_centerline_span(curved,circuit,false);
     double matched_length=0;
     for(size_t i=1;i<marked.size();++i)matched_length+=length(marked[i]-marked[i-1]);
     verify(matched_length>370&&matched_length<402,"wide painted centerline covers the entire circuit, including the repeated start station");
     curved.markings={{60,{{0,0},{0,80}}},{60,{{100,80},{100,0},{0,0}}}};
-    verify(match_taxi_centerline_span(curved,circuit,false,true).empty(),"strict execution cannot fill missing paint with navigation edges");
+    verify(match_taxi_centerline_span(curved,circuit,false).empty(),"strict execution cannot fill missing paint with navigation edges");
 
     scenario("route/auto-taxi-speed-and-stop");
     AutoTaxi taxi;
@@ -212,6 +360,14 @@ int main(){try{
         {1,{{{12,-10},{30,-10},{30,170},{12,170}}}},
     };
     verify(!plan_taxi_capture(apron,ppos_path,{},10),"forward approach cannot cut across unpaved ground");
+    const std::vector<Vec2> listed_track{{0,0},{0,100},{0,200}};
+    const auto suffix=taxi_route_suffix(listed_track,{0,140},0);
+    const auto resume=plan_taxi_capture(Airport{},suffix,{0,140},0);
+    verify(resume&&resume->track.size()==2&&resume->track.front().y==140&&resume->track.back().y==200,
+        "auto taxi starts midway along a listed route without returning to its origin");
+    verify(taxi_route_suffix(listed_track,{0,140},180).empty()&&
+        taxi_route_suffix(listed_track,{20,140},0).empty()&&taxi_route_suffix(listed_track,{0,200},0).empty(),
+        "auto taxi rejects the wrong heading, off-route position, and route endpoint");
 
     scenario("route/rolling-btv-exit-capture");
     const Runway landing{"18","36",{0,0},{0,2000},45};

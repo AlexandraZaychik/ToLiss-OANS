@@ -370,6 +370,10 @@ void XPLMDestroyMenu(XPLMMenuID menu) {menu_sizes.erase(menu);
 int XPLMAppendMenuItem(XPLMMenuID menu,const char* label,void* item,int) {if(menu==reinterpret_cast<void*>(1))return 0;
     const int index=menu_sizes[menu]++;
     menu_items.emplace_back(label,item);item_menus.push_back(menu);item_local_indices.push_back(index);item_checks.push_back(xplm_Menu_NoCheck);item_enabled.push_back(true);return index;}
+void XPLMAppendMenuSeparator(XPLMMenuID menu) {
+    const int index=XPLMAppendMenuItem(menu,"",nullptr,0);
+    XPLMEnableMenuItem(menu,index,0);
+}
 void XPLMEnableMenuItem(XPLMMenuID menu,int index,int enabled) {
     for(size_t i=0;i<menu_items.size();++i)if(item_menus[i]==menu&&item_local_indices[i]==index)item_enabled[i]=enabled!=0;
 }
@@ -386,7 +390,25 @@ void XPLMGetSystemPath(char* path) {std::strcpy(path,system_path.c_str());}
 void XPLMDebugString(const char*) {}
 XPLMCommandRef XPLMFindCommand(const char* name) {auto& c=commands[name];c.name=name;return &c;}
 XPLMCommandRef XPLMCreateCommand(const char* name,const char*) {return XPLMFindCommand(name);}
-void XPLMCommandOnce(XPLMCommandRef id) {auto& c=*static_cast<Command*>(id);if(c.handler)c.handler(id,xplm_CommandBegin,c.data);fms_command(c.name);if(c.handler)c.handler(id,xplm_CommandEnd,c.data);}
+void XPLMCommandOnce(XPLMCommandRef id) {
+    auto& c=*static_cast<Command*>(id);
+    if(c.handler)c.handler(id,xplm_CommandBegin,c.data);
+    fms_command(c.name);
+    const std::string prefix="laminar/B738/EFIS_control/";
+    if(c.name.rfind(prefix,0)==0) {
+        const auto suffix=c.name.substr(prefix.size());
+        const auto split=suffix.find('/');
+        if(split!=std::string::npos) {
+            const auto action=suffix.substr(split+1);
+            if(action=="map_range_up"||action=="map_range_dn") {
+                const auto selector="laminar/B738/EFIS/"+suffix.substr(0,split)+"/map_range";
+                const auto old=MockGet(selector.c_str(),0);
+                MockSet(selector.c_str(),0,std::clamp(old+(action=="map_range_up"?1:-1),0.,7.));
+            }
+        }
+    }
+    if(c.handler)c.handler(id,xplm_CommandEnd,c.data);
+}
 void XPLMRegisterCommandHandler(XPLMCommandRef id,XPLMCommandCallback_f cb,int,void* ptr) {auto& c=*static_cast<Command*>(id);c.handler=cb;c.data=ptr;++command_handlers;}
 void XPLMUnregisterCommandHandler(XPLMCommandRef id,XPLMCommandCallback_f,int,void*) {static_cast<Command*>(id)->handler=nullptr;--command_handlers;}
 }

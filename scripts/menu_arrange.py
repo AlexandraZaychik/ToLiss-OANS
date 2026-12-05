@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 
-ROW = re.compile(r'OANS_MENU\((\w+),\s*(\w+),\s*("(?:[^"\\]|\\.)*"),\s*(\d+)\)')
+ROW = re.compile(r'OANS_MENU\((\w+),\s*(\w+),\s*("(?:[^"\\]|\\.)*"),\s*(-?\d+)\)')
 
 
 @dataclass(frozen=True)
@@ -37,11 +37,11 @@ def parse(text: str) -> list[Entry]:
         action = int(action_text)
         if key in seen or parent not in seen or (parent != "root" and seen[parent].action):
             raise ValueError(f"菜单 ID 重复或父菜单无效：{key}")
-        if action and (action in actions or not 1 <= action <= 43):
+        if action < -1 or (action > 0 and (action in actions or action > 47)):
             raise ValueError(f"菜单动作 ID 重复或无效：{action}")
         entry = Entry(key, parent, json.loads(label), action)
         seen[key] = entry
-        if action:
+        if action > 0:
             actions.add(action)
         entries.append(entry)
     if not entries:
@@ -76,7 +76,7 @@ def config_defaults(source: str) -> dict[str, str]:
     match = re.search(r'struct Config\s*\{([^}]*)\}', source)
     if not match:
         raise ValueError("无法读取插件默认配置")
-    return dict(re.findall(r'\b(\w+)\s*=\s*(true|false|\d+|MenuLanguage::\w+)', match.group(1)))
+    return dict(re.findall(r'\b(\w+)\s*=\s*(true|false|\d+|(?:MenuLanguage|ZoomMode)::\w+)', match.group(1)))
 
 
 def save(path: Path, previous: str, ordered: list[Entry]) -> str:
@@ -112,6 +112,7 @@ TEXT_EN = {
     '无法读取插件默认配置': 'Cannot read plugin defaults',
     '子菜单': 'Submenu',
     '菜单项': 'Item',
+    '分隔线': 'Separator',
     '保存后需重新编译插件生效 · Alt+↑ / Alt+↓ 移动 · Ctrl+S 保存': 'Rebuild the plugin after saving · Alt+↑ / Alt+↓ Move · Ctrl+S Save',
     '读取失败': 'Read failed',
     '保存失败': 'Save failed',
@@ -214,7 +215,7 @@ class MenuArrange:
         return self.chinese_labels.get(entry.id, entry.label) if self.language.get() == "中文" else entry.label
 
     def default_value(self, entry: Entry) -> str:
-        switches = {"status_bar": "status_bar", "scale_button": "scale_button",
+        switches = {"status_bar": "status_bar",
                     "traffic": "adsb_in", "close_when_takeoff": "close_when_takeoff"}
         if entry.id in switches:
             return self.tr("开启" if self.defaults[switches[entry.id]] == "true" else "关闭")
@@ -226,6 +227,11 @@ class MenuArrange:
         }
         if entry.id == "language":
             return self.tr("跟随模拟器") if self.defaults["language"] == "MenuLanguage::automatic" else self.defaults["language"].split("::")[-1]
+        if entry.id == "zoom_mode":
+            return self.label(self.entries["zoom_buttons" if self.defaults["zoom_buttons"] == "true" else "zoom_wheel"])
+        if entry.id == "zoom_wheel":
+            mode = self.defaults["zoom_mode"].split("::")[-1]
+            return self.label(self.entries["zoom_" + ("keep_switch" if mode == "wheel" else mode)])
         if entry.id in options:
             key, choices = options[entry.id]
             value = self.defaults[key]
@@ -236,7 +242,8 @@ class MenuArrange:
         return "—"
 
     def row_values(self, entry: Entry):
-        return (self.tr("子菜单" if entry.action == 0 else "菜单项"), self.default_value(entry))
+        kind = "分隔线" if entry.action < 0 else "子菜单" if entry.action == 0 else "菜单项"
+        return (self.tr(kind), self.default_value(entry))
 
     def set_status(self, text: str, **values):
         self.status.set(self.tr(text, **values))

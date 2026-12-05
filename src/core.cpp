@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cctype>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -368,6 +369,37 @@ std::optional<IndexEntry> nearest_canonical(const std::vector<IndexEntry>& entri
         double v=length(local(e.lat,e.lon,lat,lon));if(v<d) {d=v;best=&e;}
     }
     if(best)return *best;
+    return std::nullopt;
+}
+AirportProximityIndex::AirportProximityIndex(std::vector<IndexEntry> canonical):entries_(std::move(canonical)) {
+    by_latitude_.reserve(entries_.size());
+    for(std::size_t i=0;i<entries_.size();++i)if(std::isfinite(entries_[i].lat))by_latitude_.push_back(i);
+    std::sort(by_latitude_.begin(),by_latitude_.end(),[this](std::size_t a,std::size_t b) {
+        return entries_[a].lat<entries_[b].lat;
+    });
+}
+std::optional<IndexEntry> AirportProximityIndex::nearest(double lat,double lon,double radius) const {
+    if(!std::isfinite(lat)||!std::isfinite(lon)||!(radius>0))return std::nullopt;
+    const auto split=std::lower_bound(by_latitude_.begin(),by_latitude_.end(),lat,
+        [this](std::size_t i,double latitude){return entries_[i].lat<latitude;});
+    auto best=entries_.size();
+    double best_distance=radius;
+    auto north_offset=[&](std::size_t i){return std::abs((entries_[i].lat-lat)*pi/180*earth);};
+    auto south=std::make_reverse_iterator(split);
+    auto north=split;
+    while(south!=by_latitude_.rend()||north!=by_latitude_.end()) {
+        const auto from_south=north==by_latitude_.end()||
+            (south!=by_latitude_.rend()&&north_offset(*south)<=north_offset(*north));
+        const auto i=from_south?*south++:*north++;
+        // Both remaining ranges are ordered by their minimum possible distance.
+        if(north_offset(i)>best_distance)break;
+        const auto& e=entries_[i];
+        const double distance=length(local(e.lat,e.lon,lat,lon));
+        if(distance<best_distance||(distance==best_distance&&best!=entries_.size()&&i<best)) {
+            best_distance=distance;best=i;
+        }
+    }
+    if(best!=entries_.size())return entries_[best];
     return std::nullopt;
 }
 Vec2 Homography::map(Vec2 p) const {

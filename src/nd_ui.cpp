@@ -233,6 +233,9 @@ bool zoom(UiState& s,bool closer) {
     const int i=nearest_range(ranges,count,s.range_nm);
     const int j=std::clamp(i+(closer?1:-1),0,count-1);s.range_nm=ranges[j];return i!=j;
 }
+void reset_zoom(UiState& s) {
+    s.range_nm=s.magknight_ranges?magknight_ranges[0]:default_ranges[0];
+}
 void search_airports(UiState& s,const std::vector<IndexEntry>& index,double,double) {
     const auto previous=s.selection>=0&&s.selection<int(s.results.size())?s.results[s.selection].icao:"";
     s.airport_first=0;s.selection=-1;s.results.clear();s.airport_initials.clear();s.initial_first=0;s.wheel={};const auto q=upper(s.query);

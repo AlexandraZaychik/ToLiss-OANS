@@ -64,7 +64,8 @@ const aircraft::Backend& backend() {
             {"swap0","laminar/A333/buttons/pfd_nd_swap_capt_status"},{"swap1","laminar/A333/buttons/pfd_nd_swap_fo_status"},
             {"ecam0","laminar/A333/ECAM_on_EFIS_capt"},{"ecam1","laminar/A333/ECAM_on_EFIS_fo"}
         },matches_laminar,display::ready,diagnostics,load_profile,make_fms,display::nd_mode,
-        display::position_ready,display::powered,display::overlay_blocked,display::advisory_available,uv,display::brightness
+        display::position_ready,display::powered,display::overlay_blocked,display::advisory_available,uv,display::brightness,nullptr,false,
+        [](int side)->aircraft::NdRangeSelector {return {side?"range_selector1":"range_selector0",5};}
     };
     return value;
 }

@@ -53,7 +53,11 @@ const aircraft::Backend& backend() {
             {"irs0","laminar/B738/irs/nd_allign"},{"irs1","laminar/B738/irs/nd_allign2"},
             {"bright","sim/cockpit2/switches/instrument_brightness_ratio"}
         },matches,display::ready,diagnostics,load_profile,make_fms,display::nd_mode,
-        display::position_ready,display::powered,display::overlay_blocked,display::advisory_available,uv,display::brightness
+        display::position_ready,display::powered,display::overlay_blocked,display::advisory_available,uv,display::brightness,nullptr,false,
+        [](int side)->aircraft::NdRangeSelector {
+            return side?aircraft::NdRangeSelector{"range1",7,"laminar/B738/EFIS_control/fo/map_range_dn","laminar/B738/EFIS_control/fo/map_range_up"}:
+                        aircraft::NdRangeSelector{"range0",7,"laminar/B738/EFIS_control/capt/map_range_dn","laminar/B738/EFIS_control/capt/map_range_up"};
+        }
     };
     return value;
 }

@@ -152,17 +152,26 @@ int main(int argc,char** argv) {
         verify(map.base_labels(0).size()==labels.size(),"dynamic fill preserves cached labels");
 
         scenario("route/viewport-clipping");
-        RouteClipper clipper;MapProjection projection;projection.radius=245;
+        RouteClipper clipper;MapProjection projection;
+        projection.anchor={300,100};
+        projection.radius=400;
+        constexpr double header_bottom=552;
         auto world=[&](std::array<Vec2,4> q){for(auto& p:q)p=projection.from(p);return q;};
         const auto crossing=world({{{-100,280},{700,280},{700,290},{-100,290}}});
-        const auto clipped=clipper.clip(crossing,projection);
+        const auto clipped=clipper.clip(crossing,projection,header_bottom);
         verify(clipped.size()>=4,"ribbon with all corners outside still crosses viewport");
-        for(auto p:clipped)verify(p.x>=-1e-8&&p.x<=600+1e-8&&p.y>=40-1e-8&&p.y<=552+1e-8&&
-            length(p-projection.anchor)<=projection.radius+1e-8,"route vertices stay inside viewport");
-        verify(clipper.clip(world({{{600,600},{700,600},{700,610},{600,610}}}),projection).empty(),
+        for(auto p:clipped)verify(p.x>=-1e-8&&p.x<=600+1e-8&&p.y>=40-1e-8&&p.y<=header_bottom+1e-8,
+            "route vertices stay inside the rectangular viewport");
+        const auto outside_arc=world({{{60,510},{200,510},{200,520},{60,520}}});
+        verify(clipper.clip(outside_arc,projection,header_bottom).size()==4,
+            "route remains visible above the ARC compass within the map");
+        const auto header_crossing=clipper.clip(world({{{60,545},{200,545},{200,560},{60,560}}}),projection,header_bottom);
+        verify(header_crossing.size()==4,"route crossing the header edge remains partially visible");
+        for(auto p:header_crossing)verify(p.y<=header_bottom+1e-8,"header clips the ribbon width");
+        verify(clipper.clip(world({{{600,600},{700,600},{700,610},{600,610}}}),projection,header_bottom).empty(),
                "fully invisible ribbon is rejected");
         projection.bottom=300;
-        const auto menu_crossing=clipper.clip(world({{{200,295},{400,295},{400,305},{200,305}}}),projection);
+        const auto menu_crossing=clipper.clip(world({{{200,295},{400,295},{400,305},{200,305}}}),projection,header_bottom);
         verify(!menu_crossing.empty(),"partly occluded ribbon survives");
         for(auto p:menu_crossing)verify(p.y>=300-1e-8,"menu bottom clips the ribbon width");
         std::cout<<"PASS representative ARC heading: atlas quads clear header; menu preserves every compass vertex\n";

@@ -46,14 +46,14 @@ bool position(const DataAccess& d,int side) {
 double brightness(const DataAccess& d,int side,bool) {
     return std::clamp(d.value(side ? "mk_brightness_fo" : "mk_brightness",0,0)/10.0,0.0,1.0);
 }
-const char* blocked(const DataAccess& d,int side,bool) {
+const char* blocked(const DataAccess& d,int side,bool,bool ignore_range) {
     if(side==1&&!d.numeric("mk_brightness_fo",0))return "MAGKNIGHT 787 FO DISPLAY INTERFACE UNAVAILABLE";
     if(!ready(d))return "MAGKNIGHT 787 DISPLAY INTERFACE UNAVAILABLE";
     if(d.value("mk_nav",side*4,0)!=1&&d.value("mk_nav",side*4+1,0)!=1)return "MAGKNIGHT 787 NAV DISPLAY NOT ACTIVE";
     if(!position(d,side))return "MAGKNIGHT 787 DISPLAY OFF OR IRS UNALIGNED";
     if(mode(d,side)<0)return "SELECT MAP / PLAN";
     const double range=d.value("range0",0,-1);
-    if(!std::isfinite(range)||range<=0||range>5)return "SET PHYSICAL ND RANGE TO 5 NM OR LESS";
+    if(!ignore_range&&(!std::isfinite(range)||range<=0||range>5))return "SET PHYSICAL ND RANGE TO 5 NM OR LESS";
     return "";
 }
 bool advisory(const DataAccess&,int,bool) {return false;}
@@ -72,7 +72,8 @@ const aircraft::Backend& backend() {
         {"range0","sim/cockpit2/EFIS/map_range_nm"}, {"mk_range_selector","sim/cockpit/switches/EFIS_map_range_selector"}, {"mode0","sim/cockpit2/EFIS/map_mode"},
         {"mk_nav","aero787/cockpit/mfd/defaultNavDisplays"}, {"mk_irs","aero787/nav/irs/aligned"},
         {"mk_brightness","aero787/cockpit/lights/inbdDisplayL"}, {"mk_brightness_fo","aero787/cockpit/lights/inbdDisplayR"}
-    },matches,ready,diagnostics,load_profile,fms,mode,position,powered,blocked,advisory,uv,brightness};
+    },matches,ready,diagnostics,load_profile,fms,mode,position,powered,blocked,advisory,uv,brightness,nullptr,false,
+        [](int)->aircraft::NdRangeSelector {return {"mk_range_selector",9};}};
     return value;
 }
 }

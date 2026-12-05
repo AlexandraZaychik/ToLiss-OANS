@@ -40,10 +40,10 @@ inline bool advisory_available(const DataAccess& d,int side,bool pfd) {
     const int index=pfd?::profile::current.pfd_brightness[side]: ::profile::current.nd_brightness[side];
     return d.numeric("bright",index)&&brightness(d,side,pfd)>=.01;
 }
-inline const char* overlay_blocked(const DataAccess& d,int side,bool) {
+inline const char* overlay_blocked(const DataAccess& d,int side,bool,bool ignore_range=false) {
     if(!display_on(d,side))return "ZIBO ND OFF / DISPLAY SWITCHING ACTIVE";
     // Zibo's physical selector uses indices, with 0=5 NM and 1=10 NM.
-    if(d.value(key("range",side),0,-1)!=0)return "SET PHYSICAL ND RANGE TO 5 NM";
+    if(!ignore_range&&d.value(key("range",side),0,-1)!=0)return "SET PHYSICAL ND RANGE TO 5 NM";
     if(nd_mode(d,side)<2)return "SELECT MAP / PLN";
     if(d.value(key("vsd",side),0,0)!=0)return "DISABLE VSD";
     if(brightness(d,side,false)<.01)return "ND BRIGHTNESS OFF";

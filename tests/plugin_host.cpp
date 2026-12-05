@@ -1,5 +1,7 @@
 // Loads the real plugin into a private mock SDK process; never attaches to X-Plane.
 #include <windows.h>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -58,16 +60,161 @@ int main(int argc,char** argv){
    set("aero787/nav/irs/aligned",0,1);set("aero787/cockpit/lights/inbdDisplayL",0,5);
    set("sim/cockpit2/EFIS/map_range_nm",0,5);set("sim/cockpit2/EFIS/map_mode",0,2);
   }
-  if(mode=="a359"||mode=="a35k") {
+  const bool a350_start=mode=="a359"||mode=="a35k";
+  if(a350_start) {
    set_icao(mode=="a359"?"A359":"A35K");
-   verify(start(name,sig,desc)==0,"A350 startup rejected");stop=nullptr;
-   verify(resources()==0,"blocked startup registers no resources");
-   FreeLibrary(plugin);FreeLibrary(mock);return 0;
   }
   if(mode!="a350-switch"&&!magknight)
    scenario((mode.empty()||mode=="language")?"native/cold-start-position-confirmation":"native/cache/"+mode);
   verify(start(name,sig,desc)==1&&enable()==1,"start and enable");
+  if(mode=="zoom"||mode=="zoom-zibo") {
+   scenario("native/nd-zoom");
+   const bool zibo=mode=="zoom-zibo";
+   if(zibo) {
+    const auto model=std::filesystem::u8path(argv[3])/"zoom-zibo.acf";
+    {std::ofstream f(model);f<<"P acf/_studio Laminar Research modified by Zibo and Twkster\nP acf/_ICAO B738\nP acf/_cgZ 59.5\nP _gear/0/_gear_z 13.59\n";}
+    configure(argv[2],argv[3],model.u8string().c_str());
+    set_icao("B738");message(0,106,nullptr);message(0,102,nullptr);
+    set("laminar/B738/EFIS_control/capt/map_mode_pos",0,2);
+    set("laminar/B738/EFIS_control/fo/map_mode_pos",0,2);
+   }
+   const auto label=function<const char*(*)(int)>(mock,"MockMenuLabel");
+   const auto project=function<void(*)()>(mock,"MockProject");
+   const auto wheel=function<int(*)(int,int,int,int)>(mock,"MockWheel");
+   const auto* selector=zibo?"laminar/B738/EFIS/capt/map_range":"AirbusFBW/NDrangeCapt";
+   const auto* fo_selector=zibo?"laminar/B738/EFIS/fo/map_range":"AirbusFBW/NDrangeFO";
+   set("sim/graphics/view/view_type",0,1026);
+   set("sim/graphics/view/window_width",0,1920);
+   set("sim/graphics/view/window_height",0,1080);
+   for(int index:{0,5,10,15})set("sim/graphics/view/acf_matrix",index,1);
+   set("sim/graphics/view/acf_matrix",13,zibo?-.57:-1.47);
+   set("sim/graphics/view/acf_matrix",14,zibo?17.3:15.8);
+   set("sim/graphics/view/projection_matrix_3d",0,.7);
+   set("sim/graphics/view/projection_matrix_3d",5,.7);
+   set("sim/graphics/view/projection_matrix_3d",11,1);
+   wait(60);
+   const auto screen_point=[&](double u,double v) {
+    project();
+    const auto state=report();
+    const auto start=state.find(" side=0 valid=1 xy=",state.find("click_projection time="));
+    verify(start!=std::string::npos,"captain ND projection available");
+    std::array<double,4> xs{},ys{};
+    char comma;
+    std::istringstream corners(state.substr(start+std::string(" side=0 valid=1 ").size()));
+    std::string marker;
+    for(int i=0;i<4;++i) {
+     corners>>marker;
+     // The coordinate token starts with xy= before the first number.
+     std::istringstream point(marker.substr(3));
+     verify(bool(point>>xs[i]>>comma>>ys[i])&&comma==',',"read projected ND corner");
+    }
+    const auto pixel=[&](const auto& a){return int(std::lround((1-v)*((1-u)*a[0]+u*a[1])+v*((1-u)*a[3]+u*a[2])));};
+    return std::pair{pixel(xs),pixel(ys)};
+   };
+   const auto scroll=[&](int clicks) {
+    const auto [x,y]=screen_point(.5,.5);
+    return wheel(1,x,y,clicks);
+   };
+   const auto open=[&]{return report().find("ND_state side=0 enabled=1")!=std::string::npos;};
+   const auto [native_x,native_y]=screen_point(.5,.5);
+   verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_keep_switch")),"default wheel input keeps OANS button");
+   verify(std::string(label(menu("zoom_separator"))).empty(),"native separator occupies its own menu row");
+   verify(!scroll(1)&&!open(),"wheel does not open OANS when button is retained");
+   const auto switch_state=report();
+   const auto box=switch_state.find(" bounds=",switch_state.find("OANS_switch side=0 visible=1"));
+   verify(box!=std::string::npos,"OANS switch shown at native minimum");
+   double l,b,r,t;
+   char comma;
+   std::istringstream bounds(switch_state.substr(box+8));
+   verify(bool(bounds>>l>>comma>>b>>comma>>r>>comma>>t),"read OANS switch bounds");
+   const auto [x,y]=screen_point((l+r)/1200,1-(b+t)/1200);
+   pointer(1,1,x,y,0);
+   pointer(1,3,x,y,0);
+   verify(open(),"OANS button opens airport map");
+   cmd("toliss_oans/capt_nd");
+   menu_click(menu("zoom_wheel_only"));
+   menu_click(menu("zoom_buttons"));
+   menu_click(menu("zoom_wheel_all"));
+   dispatch_menu_item(menu("zoom_wheel_all"));
+   verify(menu_checked(menu("zoom_buttons"))&&menu_checked(menu("zoom_wheel_only"))&&!menu_checked(menu("zoom_wheel_all")),
+          "button input disables wheel choices and retains the last wheel setting");
+   cmd("toliss_oans/reload");
+   menu_click(menu("zoom_wheel"));
+   verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_wheel_only")),"return to saved wheel choice after reload");
+   set(selector,0,1);
+   project();
+   verify(!wheel(1,native_x,native_y,1)&&get(selector,0)==1&&!open(),"OANS-only mode leaves native range alone");
+   set(selector,0,0);
+   verify(scroll(1)&&open(),"OANS-only mode opens on inward tick at native minimum");
+   verify(scroll(-1)&&!open()&&get(selector,0)==0,"outward tick returns to native minimum");
+   menu_click(menu("zoom_wheel_all"));
+   set(selector,0,2);
+   set(fo_selector,0,3);
+   verify(scroll(1)&&get(selector,0)==1&&get(fo_selector,0)==3&&!open(),"all ranges controls only the ND under the cursor");
+   verify(scroll(1)&&get(selector,0)==0&&!open(),"reaching native minimum leaves OANS closed");
+   verify(scroll(1)&&open(),"one further inward tick enters OANS");
+   verify(scroll(1)&&report().find("view=0 panel=0 range_nm=1 ")!=std::string::npos,"wheel zooms inside OANS");
+   verify(scroll(-1)&&scroll(-1)&&!open()&&get(selector,0)==0,"wheel exits OANS to native minimum");
+   verify(scroll(-1)&&get(selector,0)==1,"wheel continues out through native ranges");
+   stop();stop=nullptr;
+   verify(resources()==0,"ND zoom test releases resources");
+   FreeLibrary(plugin);FreeLibrary(mock);return 0;
+  }
+  const auto open_planner_without_nd=[&] {
+   const auto state=report();
+   verify(state.find("AIRCRAFT_IDENTIFICATION state=UNSUPPORTED plugin_enabled=1")!=std::string::npos,
+          "unsupported aircraft keeps the plugin enabled without an ND backend");
+   menu_click(menu("route_plan"));const int route=visible_window("ToLiss OANS - Route Plan");
+   verify(route>=0,"route planner opens from the menu");
+   const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
+   const std::string shown=window_text(route);
+   verify(shown.find("Auto taxi\n")!=std::string::npos&&shown.find("Show on ND\n")!=std::string::npos&&
+          shown.find("Plan\n")!=std::string::npos&&shown.find("Stop show\n")==std::string::npos,
+          "route planner keeps planning, taxi and the disabled ND action visible");
+   return route;
+  };
+  if(a350_start) {
+   wait(60);
+   const int route=open_planner_without_nd();
+   const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
+   set("sim/flightmodel2/gear/on_ground",0,1);set("sim/flightmodel2/gear/on_ground",1,1);
+   set("sim/aircraft/overflow/acf_gear_steers",0,1);set("sim/aircraft/parts/acf_gear_znodef",0,-7);
+   set("sim/aircraft/parts/acf_gear_znodef",1,8);set("sim/aircraft/gear/acf_nw_steerdeg1",0,60);
+   set("sim/aircraft/engine/acf_num_engines",0,2);
+   for(int i:{0,1}) {
+    set("sim/flightmodel2/engines/engine_is_burning_fuel",i,1);
+    set("sim/flightmodel2/engines/N1_percent",i,20);
+   }
+   set("sim/time/sim_speed",0,1);set("sim/flightmodel/position/groundspeed",0,0);
+   set("sim/flightmodel/position/latitude",0,30.0007);set("sim/flightmodel/position/longitude",0,120.02015);
+   set("sim/flightmodel/position/psi",0,190);
+   click_at(route,35,160);
+   for(char c:std::string("[ZALT] PPOS-A1-RW09"))key(c);
+   const char* steering_override="sim/operation/override/override_wheel_steer";
+   set(steering_override,0,0);
+   key(13);wait(10);
+   verify(get(steering_override,0)==0&&report().find("airport=NONE requested=\n")!=std::string::npos,
+          "Enter cannot start taxi or load a route for ND display");
+   click_at(route,35,100);wait(10);
+   verify(get(steering_override,0)==0&&report().find("airport=NONE requested=\n")!=std::string::npos,
+          "disabled ND button cannot start taxi or load a route for ND display");
+   click_at(route,245,100);
+   verify(std::string(window_text(route)).find("Put ... between route items")!=std::string::npos,
+          "Plan still handles the route and shows feedback without an ND backend");
+   click_at(route,35,160);
+   function<void(*)(int,int,int)>(mock,"MockKeyFlags")('a',4,0x41);
+   for(char c:std::string("PPOS-A1-RW09"))key(c);
+   click_at(route,450,100);
+   verify(get(steering_override,0)==1&&std::string(window_text(route)).find("Stop taxi")!=std::string::npos,
+          std::string("Auto taxi button acquires generic controls: ")+window_text(route));
+   advance(.025f);
+   verify(get(steering_override,0)==1,"active taxi continues without an ND backend");
+   disable();verify(get(steering_override,0)==0,"disabling releases the generic controls");
+   stop();stop=nullptr;verify(resources()==0,"A350 stop releases resources");
+   FreeLibrary(plugin);FreeLibrary(mock);return 0;
+  }
   if(magknight) {
+   menu_click(menu("zoom_buttons"));
    wait(60);
    set("sim/flightmodel2/gear/on_ground",0,1);
    set("sim/flightmodel/position/latitude",0,30);set("sim/flightmodel/position/longitude",0,120.012);
@@ -182,9 +329,17 @@ int main(int argc,char** argv){
    FreeLibrary(plugin);FreeLibrary(mock);return 0;
   }
   if(mode=="a350-switch") {
-   set_icao("A359");message(0,102,nullptr);verify(enable()==0,"A359 cannot be enabled after switching");
-   set_icao("A320");verify(enable()==1,"non-A350 can be enabled");
-   set_icao("A35K");advance(.1f);verify(enable()==0,"A35K detected by flight loop");
+   wait(60);
+   const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
+   const auto verify_nd_button=[&] {
+    menu_click(menu("route_plan"));const int route=visible_window("ToLiss OANS - Route Plan");
+    verify(route>=0&&std::string(window_text(route)).find("Show on ND\n")!=std::string::npos,
+           "supported aircraft offers both route actions");
+   };
+   verify_nd_button();
+   set_icao("A359");message(0,102,nullptr);wait(2);open_planner_without_nd();
+   set_icao("A35K");message(0,102,nullptr);wait(2);open_planner_without_nd();
+   set_icao("A320");message(0,102,nullptr);wait(2);verify_nd_button();
    stop();stop=nullptr;verify(resources()==0,"stop releases resources");
    FreeLibrary(plugin);FreeLibrary(mock);return 0;
   }
@@ -237,12 +392,16 @@ int main(int argc,char** argv){
    verify(focus()==-1,"clicking route window background blurs its field");
    click_at(route_window,35,160);
    key('[');key(13);
+   verify(std::string(window_text(route_window)).find("Use one airport tag: [ICAO].")==std::string::npos,
+          "Enter does not apply or validate the taxi route");
+   click_at(route_window,35,100);
    verify(std::string(window_text(route_window)).find("Use one airport tag: [ICAO].")!=std::string::npos,"English input error is drawn");
    menu_click(menu("language_chinese"));
    verify(std::string(label(menu("extra_features")))=="额外功能"&&std::string(label(menu("btv")))=="BTV","extra features and BTV labels survive language switch");
    verify(std::string(window_title(route_window)).find("滑行路线规划")!=std::string::npos,"open route title switches immediately");
    const std::string chinese_route=window_text(route_window);
-   for(const auto* caption:{"应用到 ND","清除路线","关闭","请使用一个机场标记：[ICAO]。","分隔符","示例"})
+   for(const auto* caption:{"显示在 ND","规划","自动滑行","请使用一个机场标记：[ICAO]。","分隔符",
+                           "[ZUCK] rw02l,b8-b a7 407","[ZUCK] ppos ... rw20l"})
     verify(chinese_route.find(caption)!=std::string::npos,std::string("route window draws Chinese caption: ")+caption);
    verify(read(package/"config.ini").find("language=chinese")!=std::string::npos,"Chinese choice persisted");
    verify(std::string(label(menu("settings")))=="设置"&&menu_checked(menu("language_chinese"))&&!menu_checked(menu("language_english")),"Chinese choice updates submenu labels and checks immediately");
@@ -396,13 +555,13 @@ int main(int argc,char** argv){
    in_air();arm_taxi();arm_btv();land_at_target(true);wait(82);
    set(reverse_ratio,0,0);wait(25);
    verify(released()&&get(steering_override,0)==0&&has_text("handoff timed out"),"the stable interval must finish inside ten seconds");
-   for(int axis:{3,37}) {
+   for(int axis:{37,73}) {
     in_air();arm_btv();arm_taxi();
     set("sim/joystick/joy_mapped_axis_avail",axis,1);
     set("sim/joystick/joy_mapped_axis_value",axis,-.20);
     land_at_target();wait(25);
     verify(released()&&get(steering_override,0)==0&&has_text("Waiting for handoff"),
-           "a held rudder or tiller axis keeps the pilot in control");
+           "a held tiller axis keeps the pilot in control");
     set("sim/joystick/joy_mapped_axis_value",axis,0);wait(12);
     set("sim/joystick/joy_mapped_axis_value",axis,.2);wait(1);
     set("sim/joystick/joy_mapped_axis_value",axis,0);wait(20);
@@ -416,10 +575,13 @@ int main(int argc,char** argv){
    land_at_target();wait(21);
    verify(get(brake_override,0)==1&&get(steering_override,0)==1&&has_text("Auto taxi engaged"),
           std::string("matching BTV transfers to rolling auto taxi: ")+text(panel));
-   set("ckpt/tillerComm",0,.15);advance(.025f);
-   verify(released()&&get(steering_override,0)==0,"cockpit tiller immediately returns control to the pilot");
-   set("ckpt/tillerComm",0,0);advance(.025f);
-   verify(get(steering_override,0)==0,"centering the cockpit tiller does not restart auto taxi");
+   set("ckpt/tillerComm",0,.20);advance(.025f);
+   verify(get(steering_override,0)==1,"cockpit tiller indication can follow the override without disengaging");
+   set("sim/joystick/joy_mapped_axis_value",37,.20);advance(.025f);
+   verify(released()&&get(steering_override,0)==0,"mapped pilot tiller immediately returns control to the pilot");
+   set("ckpt/tillerComm",0,0);
+   set("sim/joystick/joy_mapped_axis_value",37,0);advance(.025f);
+   verify(get(steering_override,0)==0,"centering the mapped tiller does not restart auto taxi");
    in_air();arm_btv();arm_taxi();land_at_target();wait(21);
    verify(get(steering_override,0)==1,"a new handoff can be armed after steering takeover");
    cmd("sim/flight_controls/brakes_regular");
@@ -442,10 +604,14 @@ int main(int argc,char** argv){
    menu_click(menu("route_plan"));const int route_window=visible_window("ToLiss OANS - Route Plan");
    verify(route_window>=0,"auto taxi controls are in the route window");
    click_at(route_window,35,160);
-   for(char c:std::string("PPOS-A1-RW09"))key(c);
+   for(char c:std::string("ppos ... rw09"))key(c);
+   click_at(route_window,310,100);
+   const std::string planned=window_text(route_window);
+   verify(planned.find("PPOS A1 RW09")!=std::string::npos,
+          "Plan replaces the gap in the route field: "+planned);
    verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"fixture taxi route is only typed");
    int l,t,r,b;geometry(route_window,&l,&t,&r,&b);
-   const auto toggle=[&]{pointer(route_window,1,l+380,b+100,0);};
+   const auto toggle=[&]{pointer(route_window,1,l+500,b+100,0);};
    const char* brake_override=toliss_taxi?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes";
    const char* steer_override=toliss_taxi?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer";
    const char* thrust_override="sim/operation/override/override_throttles";
@@ -469,6 +635,9 @@ int main(int argc,char** argv){
    set("sim/joystick/joy_mapped_axis_avail",37,1);set("sim/joystick/joy_mapped_axis_value",37,.2);
    toggle();verify(own(false)&&get(park,0)==1,"held tiller prevents manual auto taxi start and parking release");
    set("sim/joystick/joy_mapped_axis_value",37,.03);
+   set("sim/joystick/joy_mapped_axis_avail",3,1);
+   set("sim/joystick/joy_mapped_axis_value",3,.5);
+   set("sim/cockpit2/controls/yoke_heading_ratio",0,.5);
    toggle();verify(own(true)&&get(brake,0)==1&&get(thrust,0)==0,
     std::string("auto taxi owns controls only after activation; window text: ")+window_text(route_window));
    advance(.025f);
@@ -479,15 +648,32 @@ int main(int argc,char** argv){
    verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"taxi does not put the route on the ND");
    click_at(route_window,35,100);
    verify(focus()==-1,"applying a route with the button leaves the input unfocused");
-   verify(own(true)&&std::string(window_text(route_window)).find("ACTIVE ZTEST")!=std::string::npos,
+   const std::string active_buttons=window_text(route_window);
+   verify(own(true)&&active_buttons.find("ACTIVE ZTEST")!=std::string::npos&&
+          active_buttons.find("Stop show")!=std::string::npos&&active_buttons.find("Stop taxi")!=std::string::npos,
           "applying to the ND during taxi leaves execution active");
-   toggle();advance(.025f);verify(get(brake,0)==1&&std::string(window_text(route_window)).find("Release brakes")!=std::string::npos,"stop holds the brakes");
+   click_at(route_window,35,100);
+   const std::string hidden_route=window_text(route_window);
+   verify(own(true)&&hidden_route.find("Show on ND")!=std::string::npos&&hidden_route.find("Route hidden from ND.")!=std::string::npos,
+          "hiding the route on the ND leaves auto taxi active");
+   click_at(route_window,35,100);
+   verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")!=std::string::npos,"the ND toggle preserves the route input");
+   toggle();advance(.025f);verify(get(brake,0)==1&&std::string(window_text(route_window)).find("Click Stop taxi again to release brakes.")!=std::string::npos,"stop holds the brakes and shows the release instruction");
    toggle();verify(get(brake,0)==0&&own(false),"release hands controls back");
    const auto type_route=[&](const std::string& draft) {
     click_at(route_window,35,160);
     function<void(*)(int,int,int)>(mock,"MockKeyFlags")('a',4,0x41);
     for(char c:draft)key(c);
    };
+   type_route("RW09 A1 TOUT");
+   set("sim/flightmodel/position/longitude",0,120.02);
+   set("sim/flightmodel/position/psi",0,0);
+   toggle();
+   verify(own(true),std::string("a listed route can start from an aligned position midway along it: ")+window_text(route_window));
+   toggle();advance(.025f);toggle();
+   verify(own(false),"stopping the resumed route returns control");
+   set("sim/flightmodel/position/longitude",0,120.02015);
+   set("sim/flightmodel/position/psi",0,190);
    type_route("PPOS-NOSUCHTAXIWAY-RW09");toggle();
    verify(own(false)&&std::string(window_text(route_window)).find("ACTIVE ZTEST")!=std::string::npos,
           "an invalid draft cannot start the earlier ND route");
@@ -510,8 +696,10 @@ int main(int argc,char** argv){
    verify(own(false),"releasing the toe brake does not restart auto taxi");
    toggle();advance(.025f);cmd("sim/flight_controls/brakes_regular");
    verify(own(false)&&get(thrust,0)==0,"brake key disengages before the pilot command executes");
+   function<void*(*)(const char*)>(mock,"XPLMFindCommand")("sim/flight_controls/rudder_lft");
    toggle();advance(.025f);cmd("sim/flight_controls/rudder_lft");
-   verify(own(false)&&get(thrust,0)==0,"rudder key disengages before the pilot command executes");
+   verify(own(true),"rudder key leaves auto taxi engaged");
+   cmd("sim/flight_controls/brakes_regular");
    function<void(*)()>(mock,"MockInhibitParkingRelease")();
    set(park,0,1);toggle();verify(own(true)&&get(brake,0)==1,"failed release starts with the brakes held");
    for(int i=0;i<17;++i) {

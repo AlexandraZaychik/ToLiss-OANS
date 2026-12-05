@@ -604,19 +604,144 @@ local function tri_chunks(t)
     return list
 end
 
--- Ring triangulieren: Teile mit gleicher Drehrichtung = Flaeche, Gegenrichtung = Loch (Dreiecks-Stuecke)
-local function tri_ring(rx, ry)
-    local main = sarea(rx, ry)
-    local f, h = {}, {}
-    for _, part in ipairs(split_ring(rx, ry)) do
-        local a = sarea(part[1], part[2])
-        if math.abs(a) > 1 then
-            local t = triangulate(part[1], part[2])
-            local dst = ((a > 0) == (main > 0)) and f or h
-            for k = 1, #t do dst[#dst + 1] = t[k] end
+-- Tessellate only the area belonging to this pavement. Drawing holes in the
+-- background colour would also erase any separate pavement below them.
+local function pavement_with_holes(outers, holes)
+    local starts, levels = {}, {}
+    for kind, rings in ipairs({ outers, holes }) do
+        for _, ring in ipairs(rings) do
+            local xs, ys, area = ring[1], ring[2], ring[3]
+            local j = #xs
+            for i = 1, #xs do
+                local y1, y2 = ys[j], ys[i]
+                if y1 ~= y2 then
+                    local lo, hi = j, i
+                    if y1 > y2 then lo, hi = i, j end
+                    local y0, yend = ys[lo], ys[hi]
+                    if not starts[y0] then starts[y0] = {} end
+                    starts[y0][#starts[y0] + 1] = {
+                        x = xs[lo], y = y0, top = yend, slope = (xs[hi] - xs[lo]) / (yend - y0),
+                        kind = kind, step = ((y1 > y2) == (area > 0)) and 1 or -1,
+                    }
+                    levels[y0], levels[yend] = true, true
+                end
+                j = i
+            end
         end
     end
-    return tri_chunks(f), tri_chunks(h)
+    local ys = {}
+    for y in pairs(levels) do ys[#ys + 1] = y end
+    table.sort(ys)
+    local tris, active, open = {}, {}, {}
+    local function x_at(edge, y)
+        return edge.x + (y - edge.y) * edge.slope
+    end
+    local function emit(span)
+        local y0, y1, left, right = span.bottom, span.top, span.left, span.right
+        local l0, r0, l1, r1 = x_at(left, y0), x_at(right, y0), x_at(left, y1), x_at(right, y1)
+        if r0 - l0 > 1e-8 then
+            tris[#tris + 1] = l0; tris[#tris + 1] = y0
+            tris[#tris + 1] = r0; tris[#tris + 1] = y0
+            tris[#tris + 1] = l1; tris[#tris + 1] = y1
+        end
+        if r1 - l1 > 1e-8 then
+            tris[#tris + 1] = l1; tris[#tris + 1] = y1
+            tris[#tris + 1] = r0; tris[#tris + 1] = y0
+            tris[#tris + 1] = r1; tris[#tris + 1] = y1
+        end
+    end
+    local function band(bottom, top)
+        local mid = (bottom + top) / 2
+        table.sort(active, function(a, b) return x_at(a, mid) < x_at(b, mid) end)
+        -- Keep coverage counts separate so overlapping holes still subtract once.
+        local next_open, left, count = {}, nil, { 0, 0 }
+        for _, edge in ipairs(active) do
+            count[edge.kind] = count[edge.kind] + edge.step
+            local inside = count[1] > 0 and count[2] == 0
+            if inside and not left then
+                left = edge
+            elseif not inside and left then
+                if x_at(edge, mid) - x_at(left, mid) > 1e-8 then
+                    -- Keep one trapezoid across bands that share both edges.
+                    local span = open[left]
+                    if span and span.right == edge then
+                        span.top = top
+                        open[left] = nil
+                    else
+                        span = { left = left, right = edge, bottom = bottom, top = top }
+                    end
+                    next_open[left] = span
+                end
+                left = nil
+            end
+        end
+        for _, edge in ipairs(active) do
+            if open[edge] then emit(open[edge]); open[edge] = nil end
+        end
+        open = next_open
+        geo_tick(#active)
+    end
+    for i = 1, #ys - 1 do
+        local bottom, top = ys[i], ys[i + 1]
+        for j = #active, 1, -1 do
+            if active[j].top == bottom then
+                if open[active[j]] then emit(open[active[j]]); open[active[j]] = nil end
+                table.remove(active, j)
+            end
+        end
+        for _, edge in ipairs(starts[bottom] or {}) do active[#active + 1] = edge end
+        -- Simplifying rings independently can introduce crossings between
+        -- adjacent boundaries. Split these bands where the edge order changes.
+        table.sort(active, function(a, b)
+            local ax, bx = x_at(a, bottom), x_at(b, bottom)
+            if ax == bx then return a.slope < b.slope end
+            return ax < bx
+        end)
+        local cuts = { bottom, top }
+        for j = 2, #active do
+            if x_at(active[j - 1], top) > x_at(active[j], top) + 1e-8 then
+                for a = 1, #active - 1 do
+                    local ax = x_at(active[a], bottom)
+                    for b = a + 1, #active do
+                        local speed = active[a].slope - active[b].slope
+                        if speed > 0 then
+                            local y = bottom + (x_at(active[b], bottom) - ax) / speed
+                            if y > bottom + 1e-8 and y < top - 1e-8 then cuts[#cuts + 1] = y end
+                        end
+                    end
+                end
+                table.sort(cuts)
+                break
+            end
+        end
+        for j = 1, #cuts - 1 do
+            if cuts[j + 1] > cuts[j] then band(cuts[j], cuts[j + 1]) end
+        end
+    end
+    for _, edge in ipairs(active) do if open[edge] then emit(open[edge]) end end
+    return tri_chunks(tris)
+end
+
+local function triangulate_pavement(rings)
+    local outers, holes = {}, {}
+    for ri, ring in ipairs(rings) do
+        local positive = sarea(ring[1], ring[2]) > 0
+        for _, part in ipairs(split_ring(ring[1], ring[2])) do
+            local area = sarea(part[1], part[2])
+            local same_winding = (area > 0) == positive
+            if math.abs(area) > 1 and (ri == 1 or same_winding) then
+                part[3] = area
+                local list = ri == 1 and same_winding and outers or holes
+                list[#list + 1] = part
+            end
+        end
+    end
+    if #holes > 0 then return pavement_with_holes(outers, holes) end
+    local tris = {}
+    for _, ring in ipairs(outers) do
+        for _, coord in ipairs(triangulate(ring[1], ring[2])) do tris[#tris + 1] = coord end
+    end
+    return tri_chunks(tris)
 end
 
 local function point_in_ring(xs, ys, px, py)
@@ -744,10 +869,10 @@ function build_geo(apt, ramp_stripes)
         return P
     end
 
-    -- Belag: Raender (braun) + Flaechen (Dreiecke), Loecher werden schwarz uebermalt
+    -- Pavement boundaries and filled meshes at each level of detail.
     S.status = "Map " .. apt.icao .. ": pavement ..."
     for _, pg in ipairs(apt.polys) do
-        local gp = { fill = {}, holes = {}, fill_m = {}, holes_m = {}, fill_c = {}, holes_c = {}, rings_m = {} }
+        local fine, medium, coarse = {}, {}, {}
         for ri, ring in ipairs(pg.rings) do
             local xs, ys = sample_nodes(to_pts(ring), true)
             add_chunks(G.pave, xs, ys)
@@ -757,27 +882,15 @@ function build_geo(apt, ramp_stripes)
             if #cx >= 3 then add_chunks(G.pave_c, cx, cy) end
             local hx, hy = decimate(xs, ys, 8, keep)
             if #hx >= 3 then add_chunks(G.pave_m, hx, hy) end
-            local fine_x, fine_y = decimate(xs, ys, 3, keep)
-            local fx, fy = fix_ring(fine_x, fine_y)
-            gp.rings_m[ri] = { fx, fy }
-            local mx2, my2 = fix_ring(hx, hy)
-            local kx2, ky2 = fix_ring(cx, cy)
-            -- je Detailstufe: Flaeche und Loecher (beruehrt sich ein Ring selbst, wird er geteilt)
-            local lv = { { fx, fy, "fill", "holes" }, { mx2, my2, "fill_m", "holes_m" }, { kx2, ky2, "fill_c", "holes_c" } }
-            local prev_f, prev_h
-            for li, L in ipairs(lv) do
-                local f, h
-                if #L[1] >= 3 then f, h = tri_ring(L[1], L[2]) elseif prev_f then f, h = prev_f, prev_h else f, h = {}, {} end
-                prev_f, prev_h = f, h
-                if ri == 1 then
-                    for _, c in ipairs(f) do table.insert(gp[L[3]], c) end
-                    for _, c in ipairs(h) do table.insert(gp[L[4]], c) end
-                else
-                    for _, c in ipairs(f) do table.insert(gp[L[4]], c) end
-                end
-            end
+            fine[ri] = { fix_ring(decimate(xs, ys, 3, keep)) }
+            medium[ri] = { fix_ring(hx, hy) }
+            coarse[ri] = { fix_ring(cx, cy) }
+            if #medium[ri][1] < 3 then medium[ri] = fine[ri] end
+            if #coarse[ri][1] < 3 then coarse[ri] = medium[ri] end
             geo_tick(#xs)
         end
+        local gp = { fill = triangulate_pavement(fine), fill_m = triangulate_pavement(medium),
+                     fill_c = triangulate_pavement(coarse), rings_m = fine }
         local bminx, bminy, bmaxx, bmaxy = math.huge, math.huge, -math.huge, -math.huge
         for _, c in ipairs(gp.fill) do
             bminx, bmaxx = math.min(bminx, c.minx), math.max(bmaxx, c.maxx)
@@ -2853,7 +2966,6 @@ function MAPX.surface_steps(C)
     local pave_L, pave_lim, pave_i = pave_lod, 0, 1
     local pave_base_lim = 0
     local FILL = { "fill_c", "fill_m", "fill" }
-    local HOLE = { "holes_c", "holes_m", "holes" }
     -- 1) Hintergrund; feinste Detailstufe der Rollflaechen, die ins Budget passt
     steps[#steps + 1] = function()
         DL.n = 0
@@ -2875,9 +2987,7 @@ function MAPX.surface_steps(C)
                 local gp = polys[pave_i]
                 pave_i = pave_i + 1
                 if in_view(gp.minx, gp.miny, gp.maxx, gp.maxy) then
-                    if draw_tris(gp[FILL[L]], MC.apron, pave_lim) then
-                        draw_tris(gp[HOLE[L]], MC.bg, pave_lim + 4000 * pave_factor)
-                    end
+                    draw_tris(gp[FILL[L]], MC.apron, pave_lim)
                 end
                 if pave_i % 8 == 0 and late() then return false end
             end

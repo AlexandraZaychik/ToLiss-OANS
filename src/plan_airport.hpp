@@ -31,6 +31,11 @@ inline bool plan_prefers_destination(bool last_consulted_destination,bool enrout
 // Keep crew consultation separate from automatic loads and draft UI selections.
 class PlanAirportSelection {
     std::string last_consulted_;
+    std::optional<IndexEntry> airborne_open_preference(const std::vector<IndexEntry>& index,const FmsPlan& plan) const {
+        if(auto selected=find_airport(index,last_consulted_))return selected;
+        if(plan.observed)return find_airport(index,plan.destination.airport);
+        return std::nullopt;
+    }
 public:
     void consult(const std::string& airport) {last_consulted_=airport;}
     void reset() {last_consulted_.clear();}
@@ -38,9 +43,13 @@ public:
     // The host supplies its canonical, aircraft-filtered airport index.
     std::optional<IndexEntry> select_airborne_open(const std::vector<IndexEntry>& index,const FmsPlan& plan,
                                                    double lat,double lon) const {
-        if(auto selected=find_airport(index,last_consulted_))return selected;
-        if(plan.observed)if(auto dest=find_airport(index,plan.destination.airport))return dest;
+        if(auto selected=airborne_open_preference(index,plan))return selected;
         return nearest_canonical(index,lat,lon);
+    }
+    std::optional<IndexEntry> select_airborne_open(const AirportProximityIndex& index,const FmsPlan& plan,
+                                                   double lat,double lon) const {
+        if(auto selected=airborne_open_preference(index.entries(),plan))return selected;
+        return index.nearest(lat,lon);
     }
     std::optional<IndexEntry> select(const std::vector<IndexEntry>& index,const FmsPlan& plan,
                                      double lat,double lon,bool enroute) const {

@@ -111,6 +111,15 @@ constexpr double airport_search_radius = 40 * 1852.0; // 40 nautical miles, in m
 std::optional<IndexEntry> nearest(const std::vector<IndexEntry>& index,double lat,double lon,double radius=airport_search_radius);
 // Reuse canonical_index output (optionally filtered); skips per-query deduplication.
 std::optional<IndexEntry> nearest_canonical(const std::vector<IndexEntry>& index,double lat,double lon,double radius=airport_search_radius);
+class AirportProximityIndex {
+    std::vector<IndexEntry> entries_;
+    std::vector<std::size_t> by_latitude_;
+public:
+    AirportProximityIndex()=default;
+    explicit AirportProximityIndex(std::vector<IndexEntry> canonical);
+    const std::vector<IndexEntry>& entries() const {return entries_;}
+    std::optional<IndexEntry> nearest(double lat,double lon,double radius=airport_search_radius) const;
+};
 // Projective mapping: corners are top left, top right, bottom right, bottom left.
 struct Homography {
     std::array<double,9> h{};

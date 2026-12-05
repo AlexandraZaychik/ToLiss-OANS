@@ -25,7 +25,8 @@ local function covered(chunks, x, y)
         for i = 1, #chunk.t, 6 do
             local ax, ay, bx, by, cx, cy = table.unpack(chunk.t, i, i + 5)
             local a, b, c = side(ax, ay, bx, by), side(bx, by, cx, cy), side(cx, cy, ax, ay)
-            if (a >= 0 and b >= 0 and c >= 0) or (a <= 0 and b <= 0 and c <= 0) then return true end
+            if math.abs(a + b + c) > 1e-8 and
+                ((a >= 0 and b >= 0 and c >= 0) or (a <= 0 and b <= 0 and c <= 0)) then return true end
         end
     end
     return false
@@ -39,6 +40,42 @@ print('PASS pavement junction preserved by all three geometry levels')
 
 local map = upvalue(a350_render, 'MAPX')
 local dl = upvalue(a350_render, 'DL')
+local function rectangle(x0, y0, x1, y1)
+    local nodes = {}
+    for _, point in ipairs({{x0,y0}, {x1,y0}, {x1,y1}, {x0,y1}}) do
+        nodes[#nodes + 1] = {lat=point[2] * meters_to_degrees, lon=point[1] * meters_to_degrees}
+    end
+    return nodes
+end
+
+-- The K3/K4 arrangement has an independent pavement inside another polygon's hole.
+local strip = {rings={rectangle(10,35,70,65)}}
+local surround = {rings={rectangle(0,0,120,120), rectangle(30,25,95,95)}}
+local samples = {{50,50,true}, {80,70,false}, {15,75,true}}
+dl.rectf = function() end
+for _, polys in ipairs({{strip,surround}, {surround,strip}}) do
+    local apt = {icao='TEST', rwys={}, ends={}, polys=polys, lines={}, nets={}, stands={}}
+    upvalue(a350_load, 'build_geo')(apt)
+    for _, quality in ipairs({0,3,5}) do
+        local result = {}
+        dl.tri = function(ax, ay, bx, by, cx, cy, colour)
+            local triangle = {t={ax,ay,bx,by,cx,cy}}
+            for i, sample in ipairs(samples) do
+                if covered({triangle}, sample[1], sample[2]) then result[i] = colour == 0xFF3E3E3E end
+            end
+        end
+        local steps = map.surface_steps({G=apt.geo,XY=function(x,y) return x,y end,sc=1,
+            x0=0,y0=0,cw=120,ch=120,vminx=0,vmaxx=120,vminy=0,vmaxy=120,
+            rng=0.5,detail_quality=quality})
+        assert(steps[1]()); assert(steps[2]())
+        for i, sample in ipairs(samples) do
+            assert((result[i] == true) == sample[3],
+                ('incorrect pavement at (%d, %d), quality %d'):format(sample[1], sample[2], quality))
+        end
+    end
+end
+print('PASS independent pavement inside a hole survives either draw order at every geometry level')
+
 local triangles, lines, width = 0, 0, nil
 dl.rectf = function() dl.n = dl.n + 6 end
 dl.tri = function() triangles = triangles + 1; dl.n = dl.n + 6 end
@@ -61,7 +98,7 @@ local function edges(n)
     return list
 end
 local polygon = {minx=0,miny=0,maxx=100,maxy=100,
-    fill_c=chunks(1),fill_m=chunks(2),fill=chunks(3),holes_c={},holes_m={},holes={}}
+    fill_c=chunks(1),fill_m=chunks(2),fill=chunks(3)}
 local geometry = {has_pave=true,polys={polygon},pave_c=edges(1),pave_m=edges(2),pave=edges(3)}
 local function draw(quality, range, scale)
     triangles, lines, width = 0, 0, nil
