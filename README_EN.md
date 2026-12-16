@@ -1,5 +1,7 @@
 # ToLiss-OANS
 
+[简体中文](./README.md) | **English**
+
 oans for:\
 ~ ToLiss all series\
 ~ Laminar Research A330 (also Calibra)\

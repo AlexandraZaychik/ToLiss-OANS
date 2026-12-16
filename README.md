@@ -1,5 +1,7 @@
 # ToLiss-OANS
 
+**简体中文** | [English](./README_EN.md)
+
 oans 支持:\
 ~ ToLiss 全系列\
 ~ Laminar Research A330（含 Calibra）\
