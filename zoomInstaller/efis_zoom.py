@@ -334,6 +334,7 @@ def validate_obj(text):
 
 
 A330_DIR = 'objects/cockpit/A330_'
+A330_INT5 = '05CA7706AA1C10063B6F012D37AA6BDDDF924D36A24177315FB6849099D239AD'
 A330 = {
     'lr-a333': ('94FF983F591BBEAAB6CB34470284C55AA4392CA6CA0A69A95AD48C3BD358C0D3',
                 '8223BF7E5BE02C8A16E50A4977716FD58F45010E398505C36508C3E9E672C9DD'),
@@ -467,7 +468,7 @@ def profile(root):
         return 'a320', ORIGINAL
     cockpit, body = A330[model]
     return model, {A330_DIR+'cockpit.obj':cockpit, A330_DIR+'int4.obj':body,
-                   A330_DIR+'int5.obj':'05CA7706AA1C10063B6F012D37AA6BDDDF924D36A24177315FB6849099D239AD'}
+                   A330_DIR+'int5.obj':A330_INT5}
 
 
 def patched(path, source, expected):

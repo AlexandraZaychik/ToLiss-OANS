@@ -7,7 +7,7 @@ oans 支持:\
 ~ Laminar Research A330（含 Calibra）\
 ~ Zibo B737\
 ~ MK B787\
-~ Falcon 8X（通过 CVS/EVS 切换，官方预计在 v2.0 正式支持）\
+~ Falcon 8X（通过 CVS/EVS 切换，官方预计在 v2.0 正式支持）
 
 原始代码来自 [A350-BTV][1]\
 以及 [X-RAAS2-xp12][2]（尚未引入）\
@@ -28,7 +28,7 @@ macOS 用户还需将下方的 "xxx" 替换为实际插件目录，并在终端�
 [xattr -d com.apple.quarantine "xxx/64/mac.xpl]
 
 对于 ToLiss320，支持真实的ZOOM旋钮\
-需额外通过 ZoomInstaller 安装ZOOM旋钮
+但需额外通过 ZoomInstaller 安装ZOOM旋钮
 
 ------------
 
@@ -43,11 +43,11 @@ A: 插件会通过 MCDU2 获取当前使用的跑道、起飞机场、着陆机�
 
 Q: ND 无法显示 OANS 或遇到其他严重问题时，如何求助？\
 A: \
-1) 安装调试版插件。\
-2) 选择机型。\
-3) 地景加载完成后，将量程旋钮调至 5 或 10 NM，等待 3 秒，然后退出 X-Plane。\
-4) 运行 "CollectLog.exe" 生成 ZIP 压缩包。\
-5) 将压缩包、"a320.acf" 和 "cockpit_inner.obj" 一起发给我（后两个文件的实际名称可能不同）。
+1~ 安装调试版插件。\
+2~ 选择机型。\
+3~ 地景加载完成后，将量程旋钮调至 5 或 10 NM，等待 3 秒，然后退出 X-Plane。\
+4~ 运行 "CollectLog.exe" 生成 ZIP 压缩包。\
+5~ 将压缩包、"a320.acf" 和 "cockpit_inner.obj" 一起发给我（后两个文件的实际名称可能不同）。
 
 致谢:\
 CHOXON 2 CHOXOFF、heart4sck、KILO_333167、ricardo404、...

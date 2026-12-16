@@ -14,4 +14,4 @@ if [[ -e "$out/ZoomInstaller.app" ]]; then
   mv "$out/ZoomInstaller.app" "$(mktemp -d "$work/previous.XXXXXX")/"
 fi
 mv "$app" "$out/"
-cp zoomInstaller/README.txt "$out/"
+cp zoomInstaller/README.md "$out/README.txt"
