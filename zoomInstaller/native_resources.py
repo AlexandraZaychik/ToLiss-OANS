@@ -1,4 +1,4 @@
-"""Build Windows resources from synthetic OBJ fragments. No aircraft files needed."""
+"""Build native resources from synthetic OBJ fragments. No aircraft files needed."""
 import ctypes as c
 import sys
 from pathlib import Path
@@ -38,7 +38,7 @@ def pack(data):
         api.CloseCompressor(handle)
 
 
-def generate(out):
+def generate(out, mac=False):
     records = []
     for key, text in templates():
         if text.startswith('POINT_COUNTS'):
@@ -63,9 +63,13 @@ def generate(out):
         for side,h in sigs.items():
             records.append((path+side,h.upper()))
     raw = ''.join(k+'\0'+v+'\0' for k,v in records).encode('ascii')
+    if mac:
+        import zlib
+        (out/'zoom.bin').write_bytes(len(raw).to_bytes(4,'little') + zlib.compress(raw, 9))
+        return
     (out/'zoom.bin').write_bytes(len(raw).to_bytes(4,'little')+pack(raw))
     (out/'zoom.rc').write_text('101 RCDATA "zoom.bin"\n',encoding='ascii')
 
 
 if __name__ == '__main__':
-    generate(Path(sys.argv[1]))
+    generate(Path(sys.argv[1]), '--mac' in sys.argv[2:])
