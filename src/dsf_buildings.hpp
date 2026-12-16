@@ -2,6 +2,17 @@
 #include "core.hpp"
 
 namespace oans {
+struct TaxiFacade {double height;std::vector<Vec2> ring;};
+std::vector<TaxiFacade> read_taxi_facades(const std::filesystem::path& root,
+    const IndexEntry& entry,const std::atomic<bool>& cancel);
+struct PaintVertex { Vec2 pos,uv; };
+struct TaxiPaint { int atlas; std::vector<PaintVertex> vertices; };
+struct EasyScene {
+    std::vector<TaxiFacade> houses;
+    std::vector<TaxiPaint> paint;
+    std::vector<char> dds[3];
+};
+EasyScene read_easy_scene(const std::filesystem::path& root,const IndexEntry& entry,const std::atomic<bool>& cancel);
 struct DsfExtraction {
     std::filesystem::path cache;
     std::string note;

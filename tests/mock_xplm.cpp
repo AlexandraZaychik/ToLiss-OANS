@@ -22,7 +22,7 @@
 #include <GL/gl.h>
 #endif
 
-struct Data {std::string name;std::vector<double> values{0};int type=xplmType_Double;std::string bytes;};
+struct Data {std::string name;XPLMGetDataf_f read=nullptr;XPLMSetDataf_f write=nullptr;void *reader=nullptr,*writer=nullptr;std::vector<double> values{0};int type=xplmType_Double;std::string bytes;};
 struct Win {XPLMCreateWindow_t params;std::string title;};
 struct Command {std::string name;XPLMCommandCallback_f handler=nullptr;void* data=nullptr;};
 std::map<std::string,Data> data;
@@ -114,6 +114,8 @@ void fms_screen(const std::string& page) {
 }
 void fms_command(const std::string& name) {
     if(park_release_enabled&&name=="toliss_airbus/park_brake_release")park_release_frames=2;
+    if(park_release_enabled&&name=="laminar/B738/push_button/park_brake_on_off")
+        XPLMSetDataf(XPLMFindDataRef("laminar/B738/parking_brake_pos"),0);
     if(park_release_enabled&&name=="sim/flight_controls/park_brake_release") {
         XPLMSetDataf(XPLMFindDataRef("sim/flightmodel/controls/parkbrake"),0);
         XPLMSetDatai(XPLMFindDataRef("sim/cockpit2/controls/park_brake_valve"),0);
@@ -163,12 +165,12 @@ __declspec(dllexport) void MockConfigure(const char* plugin,const char* root,con
 __declspec(dllexport) void MockSet(const char* name,int i,double v) {
     // Fixtures can configure cold aircraft providers before the plugin binds them.
     XPLMFindDataRef(name);
-    auto& d=data.at(name);if(i>=static_cast<int>(d.values.size()))d.values.resize(i+1);d.values[i]=v;
+    auto& d=data.at(name);if(d.write){d.write(d.writer,float(v));return;}if(i>=static_cast<int>(d.values.size()))d.values.resize(i+1);d.values[i]=v;
 }
 __declspec(dllexport) void MockSetData(const char* name,const char* value) {
     auto& d=data[name];d.name=name;d.type=xplmType_Data;d.bytes=value;
 }
-__declspec(dllexport) double MockGet(const char* name,int i) {return data.at(name).values.at(i);}
+__declspec(dllexport) double MockGet(const char* name,int i) {auto& d=data.at(name);return d.read?d.read(d.reader):d.values.at(i);}
 __declspec(dllexport) int MockSetters() {return setter_count;}
 __declspec(dllexport) void MockAdvance(float dt) {
     elapsed+=dt;
@@ -219,11 +221,24 @@ __declspec(dllexport) int MockResources() {return static_cast<int>(windows.size(
 __declspec(dllexport) int MockMenuItems() {return static_cast<int>(menu_items.size());}
 __declspec(dllexport) const char* MockMenuLabel(int i) {return menu_items.at(i).first.c_str();}
 __declspec(dllexport) int MockMenuChecked(int i) {return item_checks.at(i)==xplm_Menu_Checked;}
+__declspec(dllexport) int MockMenuEnabled(int i) {return item_enabled.at(i);}
 __declspec(dllexport) void MockDispatchMenuItem(int i) {if(menu_handler)menu_handler(nullptr,menu_items.at(i).second);}
 __declspec(dllexport) void MockMenuClick(int i) {if(item_enabled.at(i))MockDispatchMenuItem(i);}
 __declspec(dllexport) void MockWindowRect(int i,int* l,int* t,int* r,int* b) {auto& w=windows.at(i)->params;*l=w.left;*t=w.top;*r=w.right;*b=w.bottom;}
 __declspec(dllexport) void MockHideWindow(int i) {windows.at(i)->params.visible=0;}
 
+XPLMDataRef XPLMRegisterDataAccessor(const char* name,XPLMDataTypeID type,int writable,
+    XPLMGetDatai_f,XPLMSetDatai_f,XPLMGetDataf_f read,XPLMSetDataf_f write,
+    XPLMGetDatad_f,XPLMSetDatad_f,XPLMGetDatavi_f,XPLMSetDatavi_f,
+    XPLMGetDatavf_f,XPLMSetDatavf_f,XPLMGetDatab_f,XPLMSetDatab_f,void* reader,void* writer) {
+    if(data.count(name))return nullptr;
+    auto& d=data[name];d.name=name;d.type=type;d.read=read;d.write=writable?write:nullptr;
+    d.reader=reader;d.writer=writer;return &d;
+}
+void XPLMUnregisterDataAccessor(XPLMDataRef ref) {
+    const auto name=static_cast<Data*>(ref)->name;
+    data.erase(name);
+}
 XPLMDataRef XPLMFindDataRef(const char* name) {
     if(!aircraft_provider_available&&std::string(name).rfind("AirbusFBW/",0)==0)return nullptr;
     if(!toliss_signatures_available&&std::string(name).rfind("toliss_airbus/",0)==0)return nullptr;
@@ -233,7 +248,9 @@ XPLMDataRef XPLMFindDataRef(const char* name) {
     if(n=="AirbusFBW/ParkBrake"||n=="AirbusFBW/TillerInputOverride"||n=="AirbusFBW/BrakePedalInputOverride"||
        n=="sim/cockpit2/controls/park_brake_valve")d.type=xplmType_Int;
     if(n=="sim/flightmodel/controls/parkbrake"||n=="AirbusFBW/TillerOvrdValue"||
-       n=="AirbusFBW/BrakePedalInputLeft"||n=="AirbusFBW/BrakePedalInputRight")d.type=xplmType_Float;
+       n=="AirbusFBW/BrakePedalInputLeft"||n=="AirbusFBW/BrakePedalInputRight"||
+       n=="laminar/B738/parking_brake_pos"||n=="laminar/B738/nosewheel_steer_override"||
+       n=="laminar/B738/toe_brake_override"||n=="laminar/B738/throttle_override")d.type=xplmType_Float;
     if(n=="AirbusFBW/throttle_input") {d.values.resize(5);d.type=xplmType_FloatArray;}
     if(n=="sim/joystick/joy_mapped_axis_value") {d.values.resize(81);d.type=xplmType_FloatArray;}
     if(n=="sim/joystick/joy_mapped_axis_avail") {d.values.resize(81);d.type=xplmType_IntArray;}

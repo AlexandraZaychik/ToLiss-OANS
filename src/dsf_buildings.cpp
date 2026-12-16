@@ -45,6 +45,9 @@ struct Tile {
     std::vector<std::vector<Point>> rings;
     std::string airport,resource,kind;
     bool overridden=false,filtered=false,property_filtered=false,overlay=false;
+    bool collect_paint=false;
+    int atlas=-1;
+    std::vector<TaxiPaint> paint;
     int depth=0;
     double height=0;
 };
@@ -123,9 +126,17 @@ void filter(int index,void* ref) {
     t.filtered=t.overridden&&index>=0&&size_t(index)<t.filters.size()&&t.filters[index]==t.airport;
 }
 void begin_polygon(unsigned int index,unsigned short height,int depth,void* ref) {
-    auto& t=*static_cast<Tile*>(ref);t.rings.clear();t.kind.clear();t.depth=depth;t.height=height;
+    auto& t=*static_cast<Tile*>(ref);t.rings.clear();t.kind.clear();t.atlas=-1;t.depth=depth;t.height=height;
     if(t.filtered||index>=t.definitions.size()||depth<2)return;
     t.resource=t.definitions[index];const auto s=lower(t.resource);
+    if(t.collect_paint&&(depth==4||depth==8)&&
+       (s.rfind("lib/airport/markings/",0)==0||s.rfind("lib/airport/signs/",0)==0)){
+        const auto name=s.substr(s.find_last_of('/')+1);
+        if(name=="drapeddirsigns.pol")t.atlas=0;
+        if(name=="drapedlocsigns.pol")t.atlas=1;
+        if(name=="drapedrwysigns.pol")t.atlas=2;
+        if(t.atlas>=0){t.kind="paint";return;}
+    }
     if(s.size()<4||s.substr(s.size()-4)!=".fac")return;
     for(const auto word:{"bridge","jetway","fence","roof","canopy","awning","interior"})if(s.find(word)!=std::string::npos)return;
     const bool terminal=s.find("terminal")!=std::string::npos||s.find("term_building")!=std::string::npos;
@@ -136,12 +147,30 @@ void begin_polygon(unsigned int index,unsigned short height,int depth,void* ref)
 void begin_ring(void* ref) {auto& t=*static_cast<Tile*>(ref);if(!t.kind.empty())t.rings.emplace_back();}
 void point(double* p,void* ref) {
     auto& t=*static_cast<Tile*>(ref);if(t.kind.empty()||t.rings.empty()||!valid(p[0],p[1]))return;
+    if(t.atlas>=0){
+        // WED stores lon,lat,[control lon,lat],s,t,[control s,t].
+        const int k=t.depth==8?4:2;
+        t.rings.back().push_back({p[0],p[1],p[k],p[k+1]});
+        return;
+    }
     const bool curve=t.depth>=4;const double cx=curve?p[t.depth-2]:p[0],cy=curve?p[t.depth-1]:p[1];
     t.rings.back().push_back({p[0],p[1],valid(cx,cy)?cx:p[0],valid(cx,cy)?cy:p[1]});
 }
 void end_ring(void*) {}
 void end_polygon(void* ref) {
     auto& t=*static_cast<Tile*>(ref);if(t.kind.empty()||t.cancel->load())return;
+    if(t.atlas>=0){
+        if(t.rings.size()!=1)return;
+        const auto& ring=t.rings.front();
+        if(ring.size()<3||!Exclusion{t.bounds}.contains(ring.front()))return;
+        TaxiPaint sign{t.atlas,{}};
+        for(const auto& p:ring){
+            if(!std::isfinite(p.cx)||!std::isfinite(p.cy))return;
+            sign.vertices.push_back({{p.lon,p.lat},{p.cx,p.cy}});
+        }
+        t.paint.push_back(std::move(sign));
+        return;
+    }
     std::vector<Point> best;double best_area=0;
     for(auto& ring:t.rings) {auto flat=flatten(std::move(ring));const double a=area(flat);if(a>best_area){best_area=a;best=std::move(flat);}}
     if(best_area<150)return;
@@ -305,7 +334,9 @@ std::vector<std::filesystem::path> dsf_scenery_packs(const std::filesystem::path
 }
 
 static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const IndexEntry& entry,
-                                     const std::filesystem::path* cache_directory,const std::atomic<bool>& cancel) {
+                                     const std::filesystem::path* cache_directory,const std::atomic<bool>& cancel,
+                                     std::vector<TaxiFacade>* facades=nullptr,std::vector<TaxiPaint>* paint=nullptr) {
+    const bool polygons=cache_directory||facades;
     DsfExtraction result;
     if(cancel.load())return result;
     const auto airport=load_airport(entry);Bounds bounds;
@@ -335,13 +366,13 @@ static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const In
             if(!regular(file))continue;
             try {
                 Tile t;t.cancel=&cancel;t.bounds=bounds;t.airport=entry.header_id.empty()?entry.icao:entry.header_id;
-                t.overridden=priority>owner_priority;
+                t.overridden=priority>owner_priority;t.collect_paint=paint!=nullptr;
                 OANS_TRACE("DSF tile read/decompress "+file.u8string());
                 auto data=read_tile(file,cancel);if(cancel.load())return {};
                 if(data.size()<28||std::memcmp(data.data(),"XPLNEDSF",8))throw std::runtime_error("invalid uncompressed DSF header");
                 const std::string_view atoms(data.data()+12,data.size()-28);
                 const bool has_stripes=has_stripe_definition(atoms);
-                if(!cache_directory&&!has_stripes) {
+                if(!polygons&&!has_stripes) {
                     // Exclusions and base-tile priority still matter. Skip decoding
                     // the point pools of tiles that cannot contain parking stripes.
                     read_tile_properties(atoms,t);
@@ -352,16 +383,20 @@ static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const In
                 size_t decoded_bytes=0;validate_atoms(data.data()+12,data.data()+data.size()-16,decoded_bytes);
                 DSFCallbacks_t cb{};cb.Cancel_f=canceled;cb.NextPass_f=next_pass;
                 cb.AcceptTerrainDef_f=ignore_def;cb.AcceptObjectDef_f=object_def;cb.AcceptNetworkDef_f=ignore_def;cb.AcceptRasterDef_f=ignore_def;
-                cb.AcceptPolygonDef_f=cache_directory?polygon_def:ignore_def;cb.AcceptProperty_f=property;cb.SetFilter_f=filter;
+                cb.AcceptPolygonDef_f=polygons?polygon_def:ignore_def;cb.AcceptProperty_f=property;cb.SetFilter_f=filter;
                 cb.AddObjectWithMode_f=add_object;
                 cb.BeginPolygon_f=begin_polygon;cb.BeginPolygonWinding_f=begin_ring;cb.AddPolygonPoint_f=point;cb.EndPolygonWinding_f=end_ring;cb.EndPolygon_f=end_polygon;
-                const int passes[]={dsf_CmdProps|dsf_CmdDefs|(has_stripes?dsf_CmdObjects:0)|(cache_directory?dsf_CmdPolys:0),0};
+                const int passes[]={dsf_CmdProps|dsf_CmdDefs|(has_stripes?dsf_CmdObjects:0)|(polygons?dsf_CmdPolys:0),0};
                 OANS_TRACE("DSFReadMem begin bytes="+std::to_string(data.size()));
                 const int code=DSFReadMem(data.data(),data.data()+data.size(),&cb,passes,&t);
                 OANS_TRACE("DSFReadMem result="+std::to_string(code));
                 if(cancel.load())return {};
                 if(code)throw std::runtime_error(std::string("DSFLib: ")+dsfErrorMessages[code]);
                 ++result.tiles;sources.push_back(file.u8string());
+                if(paint)for(auto& sign:t.paint){
+                    for(auto& v:sign.vertices)v.pos=local(v.pos.y,v.pos.x,airport.lat,airport.lon);
+                    paint->push_back(std::move(sign));
+                }
                 for(auto& b:t.buildings) {
                     const bool excluded=std::any_of(exclusions.begin(),exclusions.end(),[&](const Exclusion& e){return std::any_of(b.ring.begin(),b.ring.end(),[&](const Point& p){return e.contains(p);});});
                     if(!excluded)buildings.push_back(std::move(b));
@@ -381,6 +416,11 @@ static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const In
         object_exclusions.insert(object_exclusions.end(),pack_object_exclusions.begin(),pack_object_exclusions.end());
     }
     if(cancel.load())return {};
+    if(facades)for(const auto& b:buildings){
+        TaxiFacade f{b.height>0?b.height:9,{}};
+        for(const auto& p:b.ring)f.ring.push_back(local(p.lat,p.lon,airport.lat,airport.lon));
+        if(f.ring.size()>=3)facades->push_back(std::move(f));
+    }
     if(!cache_directory)return result;
     result.buildings=buildings.size();
     result.terminals=std::count_if(buildings.begin(),buildings.end(),[](const Building& b){return b.kind=="terminal";});
@@ -415,6 +455,29 @@ static DsfExtraction scan_runtime_dsf(const std::filesystem::path& root,const In
     result.note="Building source: extracted runtime scenery DSF: "+std::to_string(result.buildings)+" footprints ("+std::to_string(result.terminals)+" terminals), "+std::to_string(result.tiles)+" tiles";
     if(!errors.empty())result.note+="; skipped unreadable tiles: "+errors;
     return result;
+}
+
+EasyScene read_easy_scene(const std::filesystem::path& root,const IndexEntry& entry,const std::atomic<bool>& cancel){
+    EasyScene data;
+    scan_runtime_dsf(root,entry,nullptr,cancel,&data.houses,&data.paint);
+    const char* names[]={"DrapedDirSigns.dds","DrapedLocSigns.dds","DrapedRwySigns.dds"};
+    for(int i=0;i<3&&!cancel.load();++i){
+        if(std::none_of(data.paint.begin(),data.paint.end(),[&](const TaxiPaint& p){return p.atlas==i;}))continue;
+        std::ifstream file(root/"Resources/default scenery/airport scenery/Ground_Signs"/names[i],std::ios::binary|std::ios::ate);
+        if(!file)continue;
+        const auto n=file.tellg();
+        if(n<128||n>32*1024*1024)continue;
+        auto& bytes=data.dds[i];bytes.resize(size_t(n));file.seekg(0);
+        if(!file.read(bytes.data(),std::streamsize(n)))bytes.clear();
+    }
+    return data;
+}
+
+std::vector<TaxiFacade> read_taxi_facades(const std::filesystem::path& root,
+    const IndexEntry& entry,const std::atomic<bool>& cancel){
+    std::vector<TaxiFacade> out;
+    scan_runtime_dsf(root,entry,nullptr,cancel,&out);
+    return out;
 }
 
 DsfExtraction extract_runtime_dsf(const std::filesystem::path& root,const IndexEntry& entry,

@@ -205,7 +205,8 @@ public:
 
     void stop(bool failed=false) {state=State::stopping;fault=failed;}
 
-    TaxiControl update(Vec2 position,double heading,double yaw_rate,double speed,double dt,double wheelbase,double max_steering) {
+    TaxiControl update(Vec2 position,double heading,double yaw_rate,double speed,double dt,double wheelbase,double max_steering,
+        double speed_cap=straight_limit) {
         if(state==State::off)return {};
         if(state==State::driving) {
             // Advance leg by leg so a crossing farther along the route cannot steal progress.
@@ -259,8 +260,11 @@ public:
                 // Tracking errors can request a slower recovery, but they
                 // must not retroactively relabel a gentle bend as a junction.
                 const double attitude_limit=std::abs(error)>30?3*kt:turning?8.5*kt:recovering?12*kt:straight_limit;
-                const double target=std::min({leg.limit,envelope,attitude_limit});
-                const double hard_cap=turning?turn_limit:straight_limit;
+                // Keep the default 2 kt margin below full braking, scaled for lower caps.
+                // Leave leg limits intact because they also identify turns.
+                const double cap=std::clamp(speed_cap,5*kt,straight_limit);
+                const double target=std::min({leg.limit,envelope,attitude_limit,cap*28/30});
+                const double hard_cap=turning?std::min(turn_limit,cap):cap;
                 const double difference=target-predicted;
                 const double desired_throttle=std::clamp(.025+.09*difference,0.0,.22);
                 throttle_=std::min(desired_throttle,throttle_+.10*dt_ok);

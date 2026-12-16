@@ -84,6 +84,20 @@ int main(){try{
     r=make_route_plan(p,"C T1 25");verify(bool(r)&&length(r.navigation_points[r.navigation_points.size()-2]-Vec2{150,50})<1e-9,"stand joins interior edge at perpendicular projection");
     verify(!make_route_plan(p,"25 T1 C")&&p.nodes.size()==3&&p.edges.size()==2,"reverse partial one-way is rejected without mutating geometry");
 
+    scenario("route/stand-across-grass");
+    Airport apron_route;
+    apron_route.nodes={{1,{-100,0}},{2,{0,0}},{3,{100,0}},{4,{0,30}},{5,{100,30}}};
+    apron_route.edges={{1,2,false,false,"A"},{2,3,false,false,"B"},{4,5,false,false,"C"}};
+    apron_route.stands={{{70,17},180,"29"}};
+    apron_route.pavements={{1,{{{-110,-10},{110,-10},{110,20},{-110,20}}}},
+                           {1,{{{-10,24},{110,24},{110,35},{-10,35}}}}};
+    const auto paved_draft=make_route_plan(apron_route,"A ... 29",std::nullopt,true);
+    verify(paved_draft.expanded_input=="A B 29"&&make_route_plan(apron_route,paved_draft.expanded_input),
+        "arrival planning uses the paved connection even when the taxiway across the grass is closer");
+    verify(make_route_plan(apron_route,"C 29").error=="No paved connection between stand 29 and the route."&&
+        make_route_plan(apron_route,"29 C").error=="No paved connection between stand 29 and the route.",
+        "explicit routes cannot connect a stand across the grass in either direction");
+
     scenario("route/adjacent-painted-turns");
     const std::vector<Vec2> first_turn={{0,30},{20,8},{34,0},{42,0}};
     const std::vector<Vec2> offset_turn={{12,0},{20,-1},{34,-8},{54,-30}};

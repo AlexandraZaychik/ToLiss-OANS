@@ -99,6 +99,7 @@ const aircraft::Backend& backend() {
             {"range0","AirbusFBW/NDrangeCapt"},{"range1","AirbusFBW/NDrangeFO"},
             {"mode0","AirbusFBW/NDmodeCapt"},{"mode1","AirbusFBW/NDmodeFO"},
             {"map0","AirbusFBW/CaptMAPAvail"},{"map1","AirbusFBW/CoMAPAvail"},
+            {"has_oans","AirbusFBW/HasOANS"},
             {"irs_align","AirbusFBW/TimeToAlign"},
             {"plan_phase","AirbusFBW/ECAMFlightPhase"},
             {"bright","AirbusFBW/DUBrightness"},{"fallback","AirbusFBW/DisplayResolutionFallback"},

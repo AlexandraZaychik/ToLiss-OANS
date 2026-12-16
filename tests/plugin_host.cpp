@@ -9,6 +9,7 @@
 #include "test_support.hpp"
 #include "menu_layout.hpp"
 #include "aircraft/magknight/identity.hpp"
+#include "aircraft/efis_zoom.hpp"
 template<class T>T function(HMODULE module,const char* name){auto p=GetProcAddress(module,name);verify(p!=nullptr,std::string("missing export ")+name);return reinterpret_cast<T>(p);}
 int main(int argc,char** argv){
  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
@@ -39,7 +40,23 @@ int main(int argc,char** argv){
   auto observers=function<int(*)(const char*)>(mock,"MockCommandObservers");
   auto menu_click=function<void(*)(int)>(mock,"MockMenuClick");auto menu_checked=function<int(*)(int)>(mock,"MockMenuChecked");
   const auto dispatch_menu_item=function<void(*)(int)>(mock,"MockDispatchMenuItem");
-  auto menu=[&](const char* id){for(size_t i=0;i<std::size(oans::menu_layout);++i)if(std::string(oans::menu_layout[i].id)==id)return int(i);throw std::runtime_error("missing menu ID");};
+  const auto menu_count=function<int(*)()>(mock,"MockMenuItems");
+  const auto zoom_entry=[](const auto& e){return std::string(e.parent)=="zoom_mode"&&e.action!=42&&e.action!=44;};
+  const auto native_zoom_menu=[&]{
+   int count=0;
+   for(const auto& e:oans::menu_layout)if(!zoom_entry(e))++count;
+   return menu_count()==count;
+  };
+  auto menu=[&](const char* id){
+   int index=0;
+   const bool hidden=native_zoom_menu();
+   for(const auto& e:oans::menu_layout) {
+    if(hidden&&zoom_entry(e))continue;
+    if(std::string(e.id)==id)return index;
+    ++index;
+   }
+   throw std::runtime_error(std::string("missing menu ID: ")+id);
+  };
   const auto package=std::filesystem::u8path(argv[2]).parent_path().parent_path();
   auto read=[](const auto& path){std::ifstream f(path);std::ostringstream out;out<<f.rdbuf();return out.str();};
   auto report=[&](){cmd("toliss_oans/diagnostics");return read(package/"interfaces.txt");};
@@ -117,45 +134,106 @@ int main(int argc,char** argv){
    };
    const auto open=[&]{return report().find("ND_state side=0 enabled=1")!=std::string::npos;};
    const auto [native_x,native_y]=screen_point(.5,.5);
-   verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_keep_switch")),"default wheel input keeps OANS button");
-   verify(std::string(label(menu("zoom_separator"))).empty(),"native separator occupies its own menu row");
-   verify(!scroll(1)&&!open(),"wheel does not open OANS when button is retained");
-   const auto switch_state=report();
-   const auto box=switch_state.find(" bounds=",switch_state.find("OANS_switch side=0 visible=1"));
-   verify(box!=std::string::npos,"OANS switch shown at native minimum");
-   double l,b,r,t;
-   char comma;
-   std::istringstream bounds(switch_state.substr(box+8));
-   verify(bool(bounds>>l>>comma>>b>>comma>>r>>comma>>t),"read OANS switch bounds");
-   const auto [x,y]=screen_point((l+r)/1200,1-(b+t)/1200);
-   pointer(1,1,x,y,0);
-   pointer(1,3,x,y,0);
-   verify(open(),"OANS button opens airport map");
-   cmd("toliss_oans/capt_nd");
-   menu_click(menu("zoom_wheel_only"));
-   menu_click(menu("zoom_buttons"));
-   menu_click(menu("zoom_wheel_all"));
-   dispatch_menu_item(menu("zoom_wheel_all"));
-   verify(menu_checked(menu("zoom_buttons"))&&menu_checked(menu("zoom_wheel_only"))&&!menu_checked(menu("zoom_wheel_all")),
-          "button input disables wheel choices and retains the last wheel setting");
-   cmd("toliss_oans/reload");
-   menu_click(menu("zoom_wheel"));
-   verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_wheel_only")),"return to saved wheel choice after reload");
-   set(selector,0,1);
-   project();
-   verify(!wheel(1,native_x,native_y,1)&&get(selector,0)==1&&!open(),"OANS-only mode leaves native range alone");
-   set(selector,0,0);
-   verify(scroll(1)&&open(),"OANS-only mode opens on inward tick at native minimum");
-   verify(scroll(-1)&&!open()&&get(selector,0)==0,"outward tick returns to native minimum");
-   menu_click(menu("zoom_wheel_all"));
-   set(selector,0,2);
-   set(fo_selector,0,3);
-   verify(scroll(1)&&get(selector,0)==1&&get(fo_selector,0)==3&&!open(),"all ranges controls only the ND under the cursor");
-   verify(scroll(1)&&get(selector,0)==0&&!open(),"reaching native minimum leaves OANS closed");
-   verify(scroll(1)&&open(),"one further inward tick enters OANS");
-   verify(scroll(1)&&report().find("view=0 panel=0 range_nm=1 ")!=std::string::npos,"wheel zooms inside OANS");
-   verify(scroll(-1)&&scroll(-1)&&!open()&&get(selector,0)==0,"wheel exits OANS to native minimum");
-   verify(scroll(-1)&&get(selector,0)==1,"wheel continues out through native ranges");
+   const auto model_dir=std::filesystem::u8path(argv[4]).parent_path();
+   const auto zoom_profile=oans::efis_zoom::inspect(model_dir,zibo?"zibo":"toliss","A320");
+   const bool patched=zoom_profile.installed();
+   verify(native_zoom_menu()==patched,"compact zoom settings for knob-equipped A320");
+   if(patched) {
+    for(int side:{0,1})
+     verify(report().find("OANS_switch side="+std::to_string(side)+" visible=0")!=std::string::npos,"patched A320 hides both ND switches");
+    const auto saved=read(package/"config.ini");
+    {std::ofstream f(package/"config.ini",std::ios::app);f<<"\nzoom_input=wheel\nzoom_mode=wheel_all\n";}
+    cmd("toliss_oans/reload");
+    {std::ofstream f(package/"config.ini");f<<saved;}
+    verify(!scroll(1)&&!open(),"ND cannot enter OANS by wheel on patched A320");
+    set(selector,0,1);
+    set(fo_selector,0,3);
+    verify(!wheel(1,native_x,native_y,1)&&get(selector,0)==1,"ND cannot change native range");
+   } else {
+    verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_keep_switch")),"default wheel input keeps OANS button");
+    verify(std::string(label(menu("zoom_separator"))).empty(),"native separator occupies its own menu row");
+    verify(!scroll(1)&&!open(),"wheel does not open OANS when button is retained");
+    const auto switch_state=report();
+    const auto box=switch_state.find(" bounds=",switch_state.find("OANS_switch side=0 visible=1"));
+    verify(box!=std::string::npos,"OANS switch shown at native minimum");
+    double l,b,r,t;
+    char comma;
+    std::istringstream bounds(switch_state.substr(box+8));
+    verify(bool(bounds>>l>>comma>>b>>comma>>r>>comma>>t),"read OANS switch bounds");
+    const auto [x,y]=screen_point((l+r)/1200,1-(b+t)/1200);
+    pointer(1,1,x,y,0);
+    pointer(1,3,x,y,0);
+    verify(open(),"OANS button opens airport map");
+    cmd("toliss_oans/capt_nd");
+    menu_click(menu("zoom_wheel_only"));
+    menu_click(menu("zoom_buttons"));
+    menu_click(menu("zoom_wheel_all"));
+    dispatch_menu_item(menu("zoom_wheel_all"));
+    verify(menu_checked(menu("zoom_buttons"))&&menu_checked(menu("zoom_wheel_only"))&&!menu_checked(menu("zoom_wheel_all")),
+           "button input disables wheel choices and retains the last wheel setting");
+    cmd("toliss_oans/reload");
+    menu_click(menu("zoom_wheel"));
+    verify(menu_checked(menu("zoom_wheel"))&&menu_checked(menu("zoom_wheel_only")),"return to saved wheel choice after reload");
+    set(selector,0,1);
+    project();
+    verify(!wheel(1,native_x,native_y,1)&&get(selector,0)==1&&!open(),"OANS-only mode leaves native range alone");
+    set(selector,0,0);
+    verify(scroll(1)&&open(),"OANS-only mode opens on inward tick at native minimum");
+    verify(scroll(-1)&&!open()&&get(selector,0)==0,"outward tick returns to native minimum");
+    menu_click(menu("zoom_wheel_all"));
+    set(selector,0,2);
+    set(fo_selector,0,3);
+    verify(scroll(1)&&get(selector,0)==1&&get(fo_selector,0)==3&&!open(),"all ranges controls only the ND under the cursor");
+    verify(scroll(1)&&get(selector,0)==0&&!open(),"reaching native minimum leaves OANS closed");
+    verify(scroll(1)&&open(),"one further inward tick enters OANS");
+    verify(scroll(1)&&report().find("view=0 panel=0 range_nm=1 ")!=std::string::npos,"wheel zooms inside OANS");
+    verify(scroll(-1)&&scroll(-1)&&!open()&&get(selector,0)==0,"wheel exits OANS to native minimum");
+    verify(scroll(-1)&&get(selector,0)==1,"wheel continues out through native ranges");
+   }
+   verify(get("calibra/efis/ready",0)==(patched?1:0),"EFIS readiness follows installed ZOOM controls");
+   if(!zibo) {
+    const char* capt="calibra/efis/range_capt";
+    const char* fo="calibra/efis/range_fo";
+    // Projected A320 knob centres under the fixed mock camera.
+    project();
+    if(zoom_profile.projected_wheel()) {
+     verify(!wheel(1,900,617,-1)&&get(capt,0)==1,"outside EFIS passes through");
+     verify(wheel(1,872,617,-1)&&get(capt,0)==0&&!open(),"knob 20 to 10");
+     verify(wheel(1,872,617,-1)&&get(capt,0)==-1&&open(),"knob 10 to ZOOM");
+     verify(report().find("OANS_switch side=0 visible=0 checked=1")!=std::string::npos,"ZOOM keeps ND switch hidden");
+     verify(wheel(1,872,617,1)&&get(capt,0)==0&&!open(),"knob ZOOM to 10");
+     verify(wheel(1,872,617,-1)&&wheel(1,872,617,-1)&&get(capt,0)==-2,"knob selects 1 NM");
+     verify(menu_checked(menu("zoom_buttons")),"default knob only");
+     menu_click(menu("zoom_wheel"));
+     verify(menu_checked(menu("zoom_wheel"))&&scroll(1)&&get(capt,0)==-3,"optional wheel zoom");
+     verify(scroll(-1)&&get(capt,0)==-2,"wheel zoom out");
+     menu_click(menu("zoom_buttons"));
+     verify(scroll(1)&&get(capt,0)==-2,"ND wheel cannot zoom in");
+     verify(scroll(-3)&&get(capt,0)==-2&&open(),"ND wheel cannot zoom out or leave OANS");
+     for(int next:{-1,0,1})verify(wheel(1,872,617,1)&&get(capt,0)==next,"knob resumes ND scale without skipping 10");
+     verify(wheel(1,1048,617,-1)&&get(fo,0)==2&&get(capt,0)==1,"FO wheel independent");
+     verify(wheel(1,1048,617,1)&&get(fo,0)==3,"FO wheel reverses");
+    } else verify(!wheel(1,872,617,-1),"stock cockpit keeps native wheel");
+    if(!patched) {
+     set(capt,0,-1);
+     verify(!open()&&get(capt,0)==0,"stock cockpit ignores ZOOM writes");
+    } else {
+     int step=0;
+     for(double nm:{2.5,1.,.5,.25,.1}) {
+      set(capt,0,--step);
+      std::ostringstream expected;expected<<"view=0 panel=0 range_nm="<<nm<<" ";
+      verify(get(capt,0)==step&&get(selector,0)==0&&get(fo,0)==3&&open()&&
+             report().find(expected.str())!=std::string::npos,"EFIS captain zoom detent");
+     }
+     set(fo,0,-2);
+     verify(get(capt,0)==-5&&get(fo,0)==-2&&get(fo_selector,0)==0,"independent FO zoom");
+     for(int i=0;i<=5;++i) {
+      set(capt,0,i);
+      verify(!open()&&get(selector,0)==i&&get(capt,0)==i&&get(fo,0)==-2,"native EFIS detent");
+     }
+     set(fo,0,0);
+    }
+   }
    stop();stop=nullptr;
    verify(resources()==0,"ND zoom test releases resources");
    FreeLibrary(plugin);FreeLibrary(mock);return 0;
@@ -214,8 +292,9 @@ int main(int argc,char** argv){
    FreeLibrary(plugin);FreeLibrary(mock);return 0;
   }
   if(magknight) {
-   menu_click(menu("zoom_buttons"));
    wait(60);
+   const auto menu_enabled=function<int(*)(int)>(mock,"MockMenuEnabled");
+   verify(native_zoom_menu(),"787 has compact zoom settings");
    set("sim/flightmodel2/gear/on_ground",0,1);
    set("sim/flightmodel/position/latitude",0,30);set("sim/flightmodel/position/longitude",0,120.012);
    cmd("toliss_oans/nearest");wait(100);
@@ -245,13 +324,13 @@ int main(int argc,char** argv){
    verify(read(package/"diagnostics.log").find(profile_name+".json")!=std::string::npos,"model-specific profile loaded");
    for(int expected:{0,1,2,0,1,2,0}) {
     const auto state=report();
-    verify(state.find("OANS_switch side=0 visible="+std::to_string(expected!=0)+" checked="+std::to_string(expected==2)+" display_mode="+std::to_string(expected))!=std::string::npos,"B788 actual command cycles off / half / full");
+    verify(state.find("OANS_switch side=0 visible=0 checked="+std::to_string(expected==2)+" display_mode="+std::to_string(expected))!=std::string::npos,"B788 actual command cycles off / half / full");
     verify(state.find("ND_state side=1 enabled=0 blocked=")!=std::string::npos,"787 FO interface available");
     cmd("toliss_oans/capt_nd");
    }
    for(int expected:{0,1,2,0}) {
     const auto state=report();
-    verify(state.find("OANS_switch side=1 visible="+std::to_string(expected!=0)+" checked="+std::to_string(expected==2)+" display_mode="+std::to_string(expected))!=std::string::npos,"787 FO cycles off / half / full");
+    verify(state.find("OANS_switch side=1 visible=0 checked="+std::to_string(expected==2)+" display_mode="+std::to_string(expected))!=std::string::npos,"787 FO cycles off / half / full");
     cmd("toliss_oans/fo_nd");
    }
    cmd("toliss_oans/fo_nd");cmd("toliss_oans/fo_nd");
@@ -283,7 +362,7 @@ int main(int argc,char** argv){
    cmd("toliss_oans/capt_nd");
    for(double range:{.5,1.,2.5,5.}) {
     set("sim/cockpit2/EFIS/map_range_nm",0,range);
-    verify(report().find("OANS_switch side=0 visible=1 checked=0 display_mode=1")!=std::string::npos,"B788 range up to 5 NM enables overlay");
+    verify(report().find("ND_state side=0 enabled=1 blocked=\n")!=std::string::npos,"B788 range up to 5 NM enables overlay");
    }
    for(double range:{0.,-1.,5.0001,10.,20.}) {
     set("sim/cockpit2/EFIS/map_range_nm",0,range);
@@ -291,7 +370,7 @@ int main(int argc,char** argv){
    }
    set("sim/cockpit2/EFIS/map_range_nm",0,5);
    set("aero787/cockpit/mfd/defaultNavDisplays",0,0);set("aero787/cockpit/mfd/defaultNavDisplays",1,1);
-   verify(report().find("OANS_switch side=0 visible=1 checked=0 display_mode=1")!=std::string::npos,"right ND pane remains available");
+   verify(report().find("ND_state side=0 enabled=1 blocked=\n")!=std::string::npos,"right ND pane remains available");
    set("aero787/cockpit/mfd/defaultNavDisplays",1,0);
    verify(report().find("blocked=MAGKNIGHT 787 NAV DISPLAY NOT ACTIVE")!=std::string::npos,"no active ND pane hides overlay");
    set("aero787/cockpit/mfd/defaultNavDisplays",0,1);
@@ -302,7 +381,7 @@ int main(int argc,char** argv){
    set("aero787/cockpit/lights/inbdDisplayL",0,5);set("sim/cockpit2/EFIS/map_mode",0,0);
    verify(report().find("blocked=SELECT MAP / PLAN")!=std::string::npos,"unsupported map mode hides overlay");
    set("sim/cockpit2/EFIS/map_mode",0,4);
-   verify(report().find("OANS_switch side=0 visible=1")!=std::string::npos,"PLAN supported");
+   verify(report().find("ND_state side=0 enabled=1 blocked=\n")!=std::string::npos,"PLAN supported");
    if(mode=="magknight") {
     // Both stretched variants declare B789: a same-ICAO aircraft reload must
     // replace the model identity and CG-relative profile, including switch-back.
@@ -311,7 +390,9 @@ int main(int argc,char** argv){
      configure(argv[2],argv[3],model.u8string().c_str());set_icao(std::string(id)=="B78X"?"B789":id);
      message(0,106,nullptr);message(0,102,nullptr);wait(60);
      verify(report().find("MAGKNIGHT_"+std::string(id)+" experimental=1")!=std::string::npos,"aircraft reload replaces canonical model identity");
-     verify(report().find("OANS_switch side=0 visible=1")!=std::string::npos,"reloaded variant retains available display interface");
+     const auto state=report();
+     const auto start=state.find("OANS_switch side=0 visible=0");
+     verify(start!=std::string::npos&&state.find(" overlay_available=1",start)<state.find('\n',start),"reloaded variant retains available display interface without switch");
     }
     // Invalid/missing profiles must clear old geometry, never reuse B788.
     const auto profile=package/"config/magknight/b78x.json";
@@ -323,6 +404,10 @@ int main(int argc,char** argv){
     const auto failed=report();
     {std::ofstream f(profile);f<<original;}
     verify(failed.find("MAGKNIGHT_UNKNOWN experimental=1")!=std::string::npos&&failed.find("blocked=AIRCRAFT PROFILE UNAVAILABLE")!=std::string::npos,"broken B78X profile cannot fall back to B788");
+    set_icao("A359");message(0,106,nullptr);message(0,102,nullptr);wait(60);
+    verify(menu_enabled(menu("zoom_mode"))&&menu_enabled(menu("zoom_buttons"))&&
+           menu_enabled(menu("zoom_wheel_all"))&&menu_checked(menu("zoom_wheel")),
+           "leaving the 787 restores the saved wheel settings");
    }
    disable();stop();stop=nullptr;verify(resources()==0,"B788 stop releases resources");
    std::cout<<"PASS "<<mk_id<<" three-stage switch, both navigation panes, display gating, model profile and cleanup\n";
@@ -589,7 +674,30 @@ int main(int argc,char** argv){
    stop();stop=nullptr;verify(resources()==0,"BTV test releases resources");
    FreeLibrary(plugin);plugin=nullptr;FreeLibrary(mock);mock=nullptr;return 0;
   }
-  if(mode=="auto-taxi"||toliss_taxi) {
+  const bool zibo_taxi=mode=="auto-taxi-zibo";
+  const bool magknight_taxi=mode=="auto-taxi-magknight";
+  if(mode=="auto-taxi"||toliss_taxi||zibo_taxi||magknight_taxi) {
+   if(zibo_taxi) {
+    const auto model=std::filesystem::u8path(argv[3])/"taxi-zibo.acf";
+    {std::ofstream f(model);f<<"P acf/_studio Laminar Research modified by Zibo and Twkster\nP acf/_ICAO B738\nP acf/_cgZ 59.5\nP _gear/0/_gear_z 13.59\n";}
+    configure(argv[2],argv[3],model.u8string().c_str());
+    set_icao("B738");message(0,106,nullptr);message(0,102,nullptr);
+    set("laminar/B738/EFIS_control/capt/map_mode_pos",0,2);
+    set("laminar/B738/EFIS_control/fo/map_mode_pos",0,2);
+   }
+   if(magknight_taxi) {
+    const auto model=std::filesystem::u8path(argv[3])/"taxi-magknight.acf";
+    {std::ofstream f(model);f<<"P acf/_ICAO B789\nP acf/_author Magknight\nP acf/_name Magknight 787-9 Aviators XP12\nPANEL_2D_BEGIN\n";}
+    configure(argv[2],argv[3],model.u8string().c_str());
+    set_icao("B789");
+    set("aero787/cockpit/mfd/defaultNavDisplays",0,1);
+    set("aero787/nav/irs/aligned",0,1);
+    set("aero787/cockpit/lights/inbdDisplayR",0,5);
+    set("aero787/cockpit/lights/inbdDisplayL",0,5);
+    set("sim/cockpit2/EFIS/map_range_nm",0,5);
+    set("sim/cockpit2/EFIS/map_mode",0,2);
+    message(0,106,nullptr);message(0,102,nullptr);
+   }
    const auto window_text=function<const char*(*)(int)>(mock,"MockWindowText");
    set("sim/flightmodel2/gear/on_ground",0,1);set("sim/flightmodel2/gear/on_ground",1,1);
    set("sim/aircraft/overflow/acf_gear_steers",0,1);set("sim/aircraft/parts/acf_gear_znodef",0,-7);
@@ -601,6 +709,18 @@ int main(int argc,char** argv){
    set("sim/time/sim_speed",0,1);set("sim/flightmodel/position/groundspeed",0,0);
    set("sim/flightmodel/position/latitude",0,30.0007);set("sim/flightmodel/position/longitude",0,120.02015);
    set("sim/flightmodel/position/psi",0,190);
+   if(zibo_taxi||magknight_taxi) {
+    wait(60);
+    const std::string backend=magknight_taxi?"magknight":"zibo";
+    verify(report().find("AIRCRAFT_BACKEND id="+backend)!=std::string::npos,"Taxi fixture selects the "+backend+" backend");
+   }
+   if(magknight_taxi) {
+    cmd("toliss_oans/nearest");wait(100);
+    const std::string diagnostic=report();
+    const auto position=diagnostic.find("OANS_POSITION ready=1");
+    verify(position!=std::string::npos&&diagnostic.substr(position,diagnostic.find('\n',position)-position).find("airport=ZTEST ")!=std::string::npos,
+           "Magknight taxi selects the fixture airport");
+   }
    menu_click(menu("route_plan"));const int route_window=visible_window("ToLiss OANS - Route Plan");
    verify(route_window>=0,"auto taxi controls are in the route window");
    click_at(route_window,35,160);
@@ -612,23 +732,33 @@ int main(int argc,char** argv){
    verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"fixture taxi route is only typed");
    int l,t,r,b;geometry(route_window,&l,&t,&r,&b);
    const auto toggle=[&]{pointer(route_window,1,l+500,b+100,0);};
-   const char* brake_override=toliss_taxi?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes";
-   const char* steer_override=toliss_taxi?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer";
-   const char* thrust_override="sim/operation/override/override_throttles";
+   const char* stock_brake="sim/operation/override/override_toe_brakes";
+   const char* stock_thrust="sim/operation/override/override_throttles";
+   const char* brake_override=toliss_taxi?"AirbusFBW/BrakePedalInputOverride":zibo_taxi?"laminar/B738/toe_brake_override":stock_brake;
+   const char* steer_override=toliss_taxi?"AirbusFBW/TillerInputOverride":zibo_taxi?"laminar/B738/nosewheel_steer_override":"sim/operation/override/override_wheel_steer";
+   const char* thrust_override=zibo_taxi?"laminar/B738/throttle_override":stock_thrust;
    const char* brake=toliss_taxi?"AirbusFBW/BrakePedalInputLeft":"sim/cockpit2/controls/left_brake_ratio";
    const char* thrust=toliss_taxi?"AirbusFBW/throttle_input":"sim/flightmodel/engine/ENGN_thro_use";
-   const char* park=toliss_taxi?"AirbusFBW/ParkBrake":"sim/flightmodel/controls/parkbrake";
+   const char* park=toliss_taxi?"AirbusFBW/ParkBrake":zibo_taxi?"laminar/B738/parking_brake_pos":"sim/flightmodel/controls/parkbrake";
    const char* stock_steer="sim/operation/override/override_wheel_steer";
-   const double stock_override=toliss_taxi?1:0;
+   const double stock_override=toliss_taxi||magknight_taxi?1:0;
    set(thrust_override,0,stock_override);set(stock_steer,0,stock_override);
    set(brake_override,0,0);set(park,0,1);
+   if(zibo_taxi)for(const char* name:{stock_steer,stock_brake,stock_thrust})set(name,0,1);
    const auto own=[&](bool engaged) {
-    return get(brake_override,0)==engaged&&get(steer_override,0)==engaged&&
-        get(thrust_override,0)==(toliss_taxi?1:engaged)&&get(stock_steer,0)==(toliss_taxi?1:engaged);
+    return get(brake_override,0)==engaged&&get(steer_override,0)==(magknight_taxi||engaged)&&
+        get(thrust_override,0)==(toliss_taxi||magknight_taxi||engaged)&&get(stock_steer,0)==(toliss_taxi||zibo_taxi||magknight_taxi||engaged)&&
+        (!zibo_taxi||(get(stock_brake,0)==1&&get(stock_thrust,0)==1));
    };
    toggle();verify(get(brake_override,0)==0&&get(park,0)==1&&
     std::string(window_text(route_window)).find("below 35%")!=std::string::npos,"high N1 leaves parking brake set");
    set(n1,1,22);
+   if(zibo_taxi) {
+    set(thrust_override,0,1);toggle();
+    verify(get(steer_override,0)==0&&get(brake_override,0)==0&&get(thrust_override,0)==1&&get(park,0)==1,
+           "an occupied Zibo override prevents takeover without clearing external control");
+    set(thrust_override,0,0);
+   }
    set("sim/joystick/joy_mapped_axis_avail",6,1);set("sim/joystick/joy_mapped_axis_value",6,.5);
    toggle();verify(get(brake_override,0)==0&&get(park,0)==1,"held toe brake also prevents parking release");
    set("sim/joystick/joy_mapped_axis_value",6,0);
@@ -640,10 +770,24 @@ int main(int argc,char** argv){
    set("sim/cockpit2/controls/yoke_heading_ratio",0,.5);
    toggle();verify(own(true)&&get(brake,0)==1&&get(thrust,0)==0,
     std::string("auto taxi owns controls only after activation; window text: ")+window_text(route_window));
+   if(zibo_taxi) {
+    // Zibo clears these between flight loops while its simulator overrides stay set.
+    set(steer_override,0,0);set(brake_override,0,0);set(brake,0,0);
+    advance(.025f);
+    verify(own(true)&&get(brake,0)==1&&get(thrust,0)==0,"Zibo reacquires the frame inputs and holds the brakes during parking release");
+    set(steer_override,0,0);set(brake_override,0,0);set(thrust_override,0,0);
+    advance(.025f);
+    verify(own(true)&&get(thrust,0)>0,"Zibo renews the frame inputs while driving");
+   }
+   else {
+   if(magknight_taxi)set(brake_override,0,0);
    advance(.025f);
-   verify(get(park,0)==toliss_taxi&&get(brake,0)==1&&get(thrust,0)==0,"parking release keeps pedal hold and idle thrust");
+   verify(own(true)&&get(park,0)==toliss_taxi&&get(brake,0)==1&&get(thrust,0)==0,
+          "parking release keeps pedal hold and idle thrust");
    if(toliss_taxi)advance(.025f);
-   advance(.025f);verify(get(park,0)==0&&get(thrust,0)>0&&get(brake,0)==0,"active auto taxi writes thrust after parking release");
+   advance(.025f);
+   }
+   verify(get(park,0)==0&&get(thrust,0)>0&&get(brake,0)==0,"active auto taxi writes thrust after parking release");
    verify(std::string(window_text(route_window)).find("Joining taxiway")!=std::string::npos,"off-centre PPOS begins with low-speed forward capture");
    verify(std::string(window_text(route_window)).find("ACTIVE ZTEST")==std::string::npos,"taxi does not put the route on the ND");
    click_at(route_window,35,100);
@@ -699,6 +843,14 @@ int main(int argc,char** argv){
    function<void*(*)(const char*)>(mock,"XPLMFindCommand")("sim/flight_controls/rudder_lft");
    toggle();advance(.025f);cmd("sim/flight_controls/rudder_lft");
    verify(own(true),"rudder key leaves auto taxi engaged");
+   if(magknight_taxi) {
+    set(stock_steer,0,0);set(brake_override,0,0);set(brake,0,1);advance(.025f);
+    verify(get(brake_override,0)==0&&get(brake,0)==0&&get(stock_steer,0)==0&&get(stock_thrust,0)==1,
+           "Magknight disengages when the aircraft drops steering authority and leaves its throttle override set");
+    set(stock_steer,0,1);
+    toggle();advance(.025f);
+    verify(own(true),"Magknight can rearm after steering authority returns");
+   }
    cmd("sim/flight_controls/brakes_regular");
    function<void(*)()>(mock,"MockInhibitParkingRelease")();
    set(park,0,1);toggle();verify(own(true)&&get(brake,0)==1,"failed release starts with the brakes held");

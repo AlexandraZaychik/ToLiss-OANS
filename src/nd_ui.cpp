@@ -227,10 +227,13 @@ void set_magknight_ranges(UiState& s,bool enabled) {
     const int count=enabled?4:5;
     s.range_nm=ranges[nearest_range(ranges,count,s.range_nm)];
 }
+int zoom_index(const UiState& s) {
+    return s.magknight_ranges?nearest_range(magknight_ranges,4,s.range_nm):nearest_range(default_ranges,5,s.range_nm);
+}
 bool zoom(UiState& s,bool closer) {
     const double* ranges=s.magknight_ranges?magknight_ranges:default_ranges;
     const int count=s.magknight_ranges?4:5;
-    const int i=nearest_range(ranges,count,s.range_nm);
+    const int i=zoom_index(s);
     const int j=std::clamp(i+(closer?1:-1),0,count-1);s.range_nm=ranges[j];return i!=j;
 }
 void reset_zoom(UiState& s) {

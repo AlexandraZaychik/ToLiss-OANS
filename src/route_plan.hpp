@@ -26,6 +26,8 @@ struct RoutePlan {
     std::optional<double> position_join_metres;
     bool follows_markings=false;
     bool ends_at_runway=false;
+    // Junctions between distinct taxiway names in traversal order.
+    std::vector<Vec2> taxiway_changes;
     explicit operator bool() const {return error.empty()&&points.size()>1;}
 };
 inline std::string route_key(std::string s) {
@@ -192,7 +194,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     auto nodes=airport.nodes;
     std::map<size_t,std::vector<std::pair<double,int>>> cuts;
     int virtual_node=-1;
-    auto attachment=[&](Vec2 point,const std::string& name,double max_distance)->std::optional<int> {
+    auto attachment=[&](Vec2 point,const std::string& name,double max_distance,bool stand=false)->std::optional<int> {
         double best=std::numeric_limits<double>::infinity(),best_t=0;
         std::optional<size_t> selected;
         for(size_t i=0;i<airport.edges.size();++i) {
@@ -203,8 +205,22 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
             const auto d=b->second-a->second;const double squared=dot(d,d);
             if(squared<1e-12)continue;
             const double t=std::clamp(dot(point-a->second,d)/squared,0.0,1.0);
-            const double distance=length(point-(a->second+d*t));
-            if(distance<best){best=distance;best_t=t;selected=i;}
+            const auto offset=a->second+d*t-point;
+            const double distance=length(offset);
+            if(distance>=best||distance>max_distance)continue;
+            if(stand&&!airport.pavements.empty()) {
+                // A nearby parallel taxiway may be across a grass island.
+                // Check the entire stand connector, including both endpoints.
+                const auto steps=std::max(1,int(std::ceil(distance)));
+                bool paved=true;
+                for(int step=0;step<=steps;++step) {
+                    if(on_airport_pavement(airport,point+offset*(double(step)/steps)))continue;
+                    paved=false;
+                    break;
+                }
+                if(!paved)continue;
+            }
+            best=distance;best_t=t;selected=i;
         }
         if(!selected||best>max_distance)return {};
         const auto& edge=airport.edges[*selected];
@@ -222,10 +238,10 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         std::isfinite(position->x)&&std::isfinite(position->y);
     const auto start_attachment=from_ppos?attachment(*position,tokens.front(),route_ppos_max_join_metres):
         resume?attachment(*position,tokens.front(),route_taxi_join_metres):
-        start.stand?attachment(start.stand->pos,tokens.front(),unrestricted):std::nullopt;
+        start.stand?attachment(start.stand->pos,tokens.front(),unrestricted,true):std::nullopt;
     const bool from_position=(from_ppos||resume)&&start_attachment.has_value();
     if(from_position)result.position_join_metres=length(*position-nodes.at(*start_attachment));
-    const auto end_attachment=end.stand?attachment(end.stand->pos,tokens.back(),unrestricted):std::nullopt;
+    const auto end_attachment=end.stand?attachment(end.stand->pos,tokens.back(),unrestricted,true):std::nullopt;
     struct Arc {int to;double metres;size_t edge;};
     std::vector<std::map<int,std::vector<Arc>>> graphs(tokens.size());
     for(size_t stage=0;stage<tokens.size();++stage) {
@@ -271,6 +287,11 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         return fail({"Current position is too far from a named taxiway.","当前位置距离有名称的滑行道过远。"});
     if(from_ppos&&!start_attachment)
         return fail({"Current position is too far from taxiway "+tokens.front()+".","当前位置距离滑行道 "+tokens.front()+" 过远。"});
+    const Stand* disconnected_stand=start.stand&&!start_attachment?start.stand:
+        end.stand&&!end_attachment?end.stand:nullptr;
+    if(disconnected_stand)
+        return fail({"No paved connection between stand "+disconnected_stand->name+" and the route.",
+            "机位 "+disconnected_stand->name+" 与路线之间没有连续的铺面接驳。"});
     auto starts=from_position?std::set<int>{*start_attachment}:endpoint_nodes(start,graphs.front(),start_attachment);
     const auto ends=endpoint_nodes(end,graphs.back(),end_attachment);
     if(starts.empty()||ends.empty())return fail({"Specified taxiway does not reach the runway.","指定的滑行道未连接到跑道。"});
@@ -288,7 +309,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     const auto no_edge=airport.edges.size();
     using State=std::tuple<int,int,bool,int,size_t,std::optional<int>>;
     const double straight_alignment=std::cos(12*pi/180);
-    struct Junction {std::vector<Vec2> paint;bool wide=false;};
+    struct Junction {std::vector<Vec2> paint;};
     std::map<std::tuple<int,int,int>,Junction> junctions;
     auto smooth_join=[&](int from,int at,int to,Vec2 in,Vec2 out,double alignment)->const Junction& {
         auto [it,inserted]=junctions.try_emplace(std::make_tuple(from,at,to));
@@ -300,7 +321,6 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         // taxiway well before the shared ATC node.
         if(junction.paint.empty()&&alignment<0) {
             junction.paint=smooth_taxi_marking(airport,vertex,in,out,90,90);
-            junction.wide=!junction.paint.empty();
         }
         return junction;
     };
@@ -368,15 +388,20 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         "按此顺序找不到连续路线，请检查单向限制及滑行道是否平滑衔接。"});
     std::vector<std::vector<std::string>> gap_names(tokens.size());
     std::vector<int> route_nodes;
+    std::vector<bool> arrived_via_turn;
     for(State s=*goal;;) {
         const auto node=std::get<1>(s);
         Vec2 p=nodes.at(node);
         if(result.points.empty()||length(result.points.back()-p)>1e-6) {
             result.points.push_back(p);
             route_nodes.push_back(node);
+            arrived_via_turn.push_back(std::get<5>(s).has_value());
         }
         const auto step=previous.find(s);
         if(step==previous.end())break;
+        const auto edge=std::get<4>(s),prior_edge=std::get<4>(step->second.from);
+        if(edge!=no_edge&&prior_edge!=no_edge&&names[edge]!=names[prior_edge])
+            result.taxiway_changes.push_back(nodes.at(std::get<1>(step->second.from)));
         auto& filled=gap_names[std::get<0>(s)];
         if(step->second.name&&(filled.empty()||filled.back()!=*step->second.name))filled.push_back(*step->second.name);
         s=step->second.from;
@@ -405,7 +430,9 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         return result;
     }
     std::reverse(result.points.begin(),result.points.end());
+    std::reverse(result.taxiway_changes.begin(),result.taxiway_changes.end());
     std::reverse(route_nodes.begin(),route_nodes.end());
+    std::reverse(arrived_via_turn.begin(),arrived_via_turn.end());
     const auto start_point=from_position?position:start.stand?std::optional<Vec2>{start.stand->pos}:std::nullopt;
     const bool prepend_start=start_point&&length(result.points.front()-*start_point)>1e-6;
     if(prepend_start)
@@ -417,8 +444,11 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     std::vector<Vec2> reference;
     size_t next=0;
     for(size_t i=1;i+1<route_nodes.size();++i) {
+        // The successor state records the turn selected by the search. Keep
+        // its paint even if the full route has gaps or short adjacent legs.
+        if(!arrived_via_turn[i+1])continue;
         const auto found=junctions.find({route_nodes[i-1],route_nodes[i],route_nodes[i+1]});
-        if(found==junctions.end()||!found->second.wide)continue;
+        if(found==junctions.end()||found->second.paint.empty())continue;
         const auto& turn=found->second.paint;
         const auto at=i+size_t(prepend_start);
         const auto in=nav[at]-nav[at-1],out=nav[at+1]-nav[at];
@@ -429,11 +459,15 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         while(first>1) {
             lead-=length(nav[first]-nav[first-1]);
             if(lead<=0)break;
+            const auto prior=nav[first-1]-nav[first-2];
+            if(dot(prior,in)<.995*length(prior)*length(in))break;
             --first;
         }
         while(last+1<nav.size()) {
             tail-=length(nav[last]-nav[last-1]);
             if(tail<=0)break;
+            const auto following=nav[last+1]-nav[last];
+            if(dot(following,out)<.995*length(following)*length(out))break;
             ++last;
         }
         if(next<first)reference.insert(reference.end(),nav.begin()+next,nav.begin()+first);
@@ -446,7 +480,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         reference.insert(reference.end(),begin,finish);
         next=std::max(next,last);
     }
-    const bool used_wide_turn=next>0;
+    const bool used_painted_turn=next>0;
     reference.insert(reference.end(),nav.begin()+next,nav.end());
     result.painted_points=match_taxi_centerline_span(airport,reference,result.ends_at_runway);
     if(result.painted_points.size()>1) {
@@ -459,7 +493,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     } else if(auto corners=match_taxi_centerline_corners(airport,reference);!corners.empty()) {
         result.points=std::move(corners);
         result.follows_markings=true;
-    } else if(used_wide_turn) {
+    } else if(used_painted_turn) {
         result.points=std::move(reference);
         result.follows_markings=true;
     }

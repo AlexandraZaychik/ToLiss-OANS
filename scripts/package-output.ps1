@@ -8,6 +8,12 @@ $cmake=Get-Content -LiteralPath (Join-Path $projectRoot 'CMakeLists.txt') -Raw
 $version=[regex]::Match($cmake,'project\(ToLissOANS VERSION ([0-9.]+)').Groups[1].Value
 if(!$version){throw 'Version missing from CMakeLists.txt'}
 $outputRoot=Join-Path $projectRoot 'output'
+$zoomSource=Join-Path $projectRoot 'zoomInstaller'
+$zoomOutput=Join-Path $outputRoot 'ZoomInstaller'
+$zoomGuide=Join-Path $zoomSource 'README.md'
+if(!(Test-Path -LiteralPath $zoomGuide)){$zoomGuide=Join-Path $zoomSource 'README.txt'}
+& (Join-Path $zoomSource 'build.ps1')
+$zoomExe=Join-Path $zoomSource 'ZoomInstaller.exe'
 $pluginOutput=Join-Path $outputRoot '00_ToLissOANS'
 $debugBuilt=Join-Path $projectRoot 'dist/ToLissOANS-debug'
 $devRoot=Join-Path $outputRoot 'code[develop purpose only]'
@@ -31,8 +37,15 @@ function Copy-Tree([string]$from,[string]$to) {
         Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
     }
 }
-foreach($name in @('src','tests','tools','scripts','vendor','assets','config','cache','A350_BTV_v2.14.3')) {
+foreach($name in @('src','tests','tools','scripts','zoomInstaller','vendor','assets','config','cache','A350_BTV_v2.14.3')) {
     Copy-Tree (Join-Path $projectRoot $name) (Join-Path $devOutput $name)
+}
+Copy-Item -LiteralPath $zoomGuide -Destination (Join-Path $devOutput 'zoomInstaller/README.txt') -Force
+New-Item -ItemType Directory -Force -Path $zoomOutput | Out-Null
+Copy-Item -LiteralPath $zoomGuide -Destination (Join-Path $zoomOutput 'README.txt') -Force
+Copy-Item -LiteralPath $zoomExe -Destination $zoomOutput -Force
+if((Get-FileHash -LiteralPath $zoomExe).Hash -ne (Get-FileHash -LiteralPath (Join-Path $zoomOutput 'ZoomInstaller.exe')).Hash) {
+    throw 'ZoomInstaller output hash mismatch'
 }
 foreach($name in @('CMakeLists.txt','config.ini','LICENSE','.gitignore')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination $devOutput -Force

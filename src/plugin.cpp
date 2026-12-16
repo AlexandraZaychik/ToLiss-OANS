@@ -30,6 +30,7 @@
 #include "nd_ui.hpp"
 #include "aircraft_profile.hpp"
 #include "aircraft/backend.hpp"
+#include "aircraft/efis_zoom.hpp"
 #include "aircraft/ff767/backend.hpp"
 #include "aircraft/magknight/display.hpp"
 #include "aircraft/magknight/range_control.hpp"
@@ -62,7 +63,7 @@
 
 using namespace oans;
 namespace {
-constexpr const char* version="0.4.58";
+constexpr const char* version="0.5.2";
 constexpr float white[3]={1,1,1},cyan[3]={.20f,.90f,1},green[3]={0,1,0},amber[3]={1,.65f,0};
 constexpr float taxi_yellow[3]={.95f,.83f,0},magenta[3]={1,.35f,1};
 AtlasFont map_font;
@@ -186,13 +187,11 @@ const char* detail_quality_settings[]={"ultra","max","xhigh","high","medium","lo
 enum class ZoomMode {wheel,wheel_only,wheel_all};
 constexpr int zoom_mode_actions[]={46,45,47};
 constexpr const char* zoom_settings[]={"wheel","wheel_only","wheel_all"};
-struct Config {bool nd=true,test=false,fms=false,simple_stand_names=true,status_bar=true,adsb_in=false,close_when_takeoff=false,with_light=false,zoom_buttons=false;MenuLanguage language=MenuLanguage::automatic;ZoomMode zoom_mode=ZoomMode::wheel;int cursor_style=0,detail_quality=4;};
+struct Config {bool nd=true,test=false,fms=false,simple_stand_names=true,status_bar=true,adsb_in=false,close_when_takeoff=false,with_light=false,zoom_buttons=false,native_zoom_wheel=false;MenuLanguage language=MenuLanguage::automatic;ZoomMode zoom_mode=ZoomMode::wheel;int cursor_style=0,detail_quality=4,route_speed_kt=30;};
 std::string current_surface;
 double surface_sample_at=0;
 SurfaceTracker surface_tracker;
 Config config;
-bool wheel_enters_oans() {return !config.zoom_buttons&&config.zoom_mode!=ZoomMode::wheel;}
-bool wheel_controls_native_range() {return !config.zoom_buttons&&config.zoom_mode==ZoomMode::wheel_all;}
 double status_bar_height() {return config.status_bar&&!config.test?stus_bar_height:0;}
 FmsPort fms_port;
 const aircraft::Backend* aircraft_backend=nullptr;
@@ -220,15 +219,19 @@ double advisory_choose_at=0;
 constexpr double airport_query_interval=30; // Seconds between periodic airport selections.
 double fms_bind_at=0;
 unsigned fms_generation_seen=0;
+efis_zoom::Profile zoom_profile;
 bool enabled=false,profile_ok=false,aircraft_ok=false,manual_airport=false;
 int nd_on[2]={0,0}; // 787: off / ND pane / full display; other aircraft: off / on
 magknight::RangeControl mk_range_control;
 bool mk_was_airborne=false;
 bool three_stage_nd() {return aircraft_backend&&std::strcmp(aircraft_backend->id,"magknight")==0;}
-bool magknight_can_open();
+bool efis_available() {return zoom_profile.installed()&&(!zoom_profile.a339||value("has_oans")<.5);}
+bool native_range_knob() {return three_stage_nd()||efis_available();}
+bool zoom_uses_buttons() {return native_range_knob()?!config.native_zoom_wheel:config.zoom_buttons;}
+bool wheel_enters_oans() {return native_range_knob()?config.native_zoom_wheel:!config.zoom_buttons&&config.zoom_mode!=ZoomMode::wheel;}
+bool wheel_controls_native_range() {return native_range_knob()?config.native_zoom_wheel:!config.zoom_buttons&&config.zoom_mode==ZoomMode::wheel_all;}
 bool oans_switch_visible(int side) {
-    if(wheel_enters_oans())return false;
-    if(three_stage_nd())return nd_on[side]||(value("mk_range_selector",0,-1)==0&&magknight_can_open());
+    if(native_range_knob()||wheel_enters_oans())return false;
     return nd_on[side]||!ff767_nd()||ff767::minimum_nd_range(aircraft_data,side);
 }
 bool boeing_nd() {return three_stage_nd()||ff767_nd();}
@@ -301,6 +304,7 @@ RoutePlan route_plan;
 AutoTaxi auto_taxi;
 struct TaxiRefs {
     Ref steer_override,brake_override,throttle_override,steer,steer_actual,left_brake,right_brake,throttle;
+    std::array<Ref,3> zibo_sim_overrides;
     Ref steerable,gear_z,steering_limit,engines,running,n1,lever,parking,parking_valve,replay,time_scale,yaw_rate;
     Ref pilot_axes,pilot_axes_available;
     std::array<Ref,2> pilot_tiller;
@@ -310,12 +314,17 @@ struct TaxiRefs {
     int gear=-1,engine_count=0;
     double wheelbase=0,max_steering=0;
     double parking_release_time=0;
-    bool owned=false,toliss=false,waiting_for_idle=false;
+    bool owned=false,toliss=false,zibo=false,magknight=false,magknight_brakes_written=false,waiting_for_idle=false;
+    bool aircraft_owns_override(const Ref& ref) const {
+        return magknight&&(&ref==&steer_override||&ref==&throttle_override);
+    }
 } taxi_refs;
 std::vector<std::pair<XPLMCommandRef,void*>> taxi_brake_commands;
 RouteMessage taxi_message;
 std::vector<std::array<Vec2,4>> route_quads;
 std::string route_query;
+std::string route_speed_edit;
+bool speed_focused=false,speed_replace=false;
 RouteMessage route_message;
 bool route_focused=false,route_dragging=false;
 size_t route_caret=0,route_anchor=0,route_first=0;
@@ -324,6 +333,7 @@ std::string route_pending_icao,route_pending_query;
 XPLMMenuID menu=nullptr;int menu_item=-1;
 struct MenuBinding {XPLMMenuID menu=nullptr;int index=-1;};
 std::array<MenuBinding,48> menu_bindings{};
+bool native_zoom_menu=false;
 std::vector<MenuBinding> menu_label_bindings;
 std::vector<XPLMMenuID> submenus;
 void check_menu_action(int action,bool checked) {
@@ -335,13 +345,17 @@ void check_menu_action(int action,bool checked) {
 bool chinese_menu() {
     return menu_uses_chinese(config.language,XPLMGetLanguage()==xplm_Language_Chinese);
 }
+const char* settings_label(std::string_view id,const char* english,bool chinese) {
+    if(native_zoom_menu&&id=="zoom_buttons")return chinese?"仅旋钮":"Knob Only";
+    return localized_menu_label(id,english,chinese);
+}
 void update_route_title();
 void update_language_menu() {
     const bool chinese=chinese_menu();
     for(size_t i=0;i<menu_label_bindings.size();++i) {
         const auto& entry=menu_layout[i];const auto& binding=menu_label_bindings[i];
         if(binding.menu&&binding.index>=0)
-            XPLMSetMenuItemName(binding.menu,binding.index,localized_menu_label(entry.id,entry.label,chinese),0);
+            XPLMSetMenuItemName(binding.menu,binding.index,settings_label(entry.id,entry.label,chinese),0);
     }
     check_menu_action(40,config.language==MenuLanguage::english);
     check_menu_action(41,config.language==MenuLanguage::chinese);
@@ -352,6 +366,11 @@ void update_cursor_menu() {
     for(int i=0;i<4;++i)check_menu_action(24+i,config.cursor_style==i);
 }
 void update_zoom_menu() {
+    if(native_zoom_menu) {
+        check_menu_action(42,!config.native_zoom_wheel);
+        check_menu_action(44,config.native_zoom_wheel);
+        return;
+    }
     check_menu_action(42,config.zoom_buttons);
     check_menu_action(44,!config.zoom_buttons);
     for(int i=0;i<3;++i) {
@@ -396,7 +415,7 @@ void update_stand_names() {
         view.feature_dropdown=view.feature_initial_dropdown=false;
     }
 }
-std::optional<Homography> click_inverse[2];
+std::optional<Homography> click_inverse[2],efis_inverse[2][2];
 std::array<Vec2,4> click_quad[2];
 double click_update_at=-1;
 double click_camera_gap=-1,click_window_size[2]={},click_screen_bounds[4]={};
@@ -559,7 +578,7 @@ std::string form_encode(const std::string& input) {
 #ifdef _WIN32
 std::string post_overpass(const char* host,const std::string& body) {
     const std::wstring wide_host(host,host+std::strlen(host));
-    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.4.58 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.5.2 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                       WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
     if(!session.value)throw std::runtime_error(winhttp_error("WinHttpOpen"));
     if(!WinHttpSetTimeouts(session.value,10000,10000,20000,45000))
@@ -725,13 +744,40 @@ MapLoadResult load_airport_map(const IndexEntry& entry,const std::filesystem::pa
         true,std::move(ramp_stripes)};
 }
 
+#ifdef FALCON_G3000
+std::optional<IndexEntry> facade_job;
+#ifdef FALCON_EASY
+std::optional<std::pair<std::string,EasyScene>> facade_result;
+#else
+std::optional<std::pair<std::string,std::vector<TaxiFacade>>> facade_result;
+#endif
+#endif
 void building_worker_main() {
     OANS_TRACE_SCOPE();
     while(!stop_worker) {
         std::optional<IndexEntry> job;
         {
             std::unique_lock<std::mutex> lock(db_mutex);
+#ifdef FALCON_G3000
+            building_cv.wait(lock,[]{return stop_worker||facade_job||!building_queue.empty();});
+            if(stop_worker)return;
+            if(facade_job){
+                auto entry=std::move(*facade_job);facade_job.reset();lock.unlock();
+                try {
+#ifdef FALCON_EASY
+                    auto data=read_easy_scene(sim_dir,entry,stop_worker);
+#else
+                    auto data=read_taxi_facades(sim_dir,entry,stop_worker);
+#endif
+                    lock.lock();
+                    if(!stop_worker&&entry.icao==advisory_requested)
+                        facade_result.emplace(entry.icao,std::move(data));
+                }catch(const std::exception& e){OANS_TRACE(e.what());}
+                continue;
+            }
+#else
             building_cv.wait(lock,[]{return stop_worker||!building_queue.empty();});
+#endif
             if(stop_worker)return;
             job=std::move(building_queue.front());building_queue.pop_front();
         }
@@ -854,6 +900,32 @@ void request_airport(const IndexEntry& e) {
     OANS_TRACE_SCOPE();
     std::lock_guard<std::mutex> lock(db_mutex);airport_map_loading=true;request=e;last_requested=e.icao;db_cv.notify_one();
 }
+bool save_config_setting(const std::string& setting,const std::string& lines) {
+    const bool change_zoom=setting=="zoom_mode";
+    std::ifstream in(plugin_dir/"config.ini");std::string line,contents;
+    std::error_code error;
+    if(!in&&(std::filesystem::exists(plugin_dir/"config.ini",error)||error))return false;
+    while(std::getline(in,line)) {
+        auto key=line.substr(0,line.find('='));
+        key.erase(std::remove_if(key.begin(),key.end(),[](unsigned char c){return std::isspace(c);}),key.end());
+        if(key!=setting&&!(change_zoom&&(key=="scale_button"||key=="zoom_input")))contents+=line+"\n";
+    }
+    if(in.bad())return false;
+    in.close();
+    const auto temp=plugin_dir/"config.ini.tmp";
+    std::ofstream out(temp);
+    if(!out)return false;
+    out<<contents;
+    out<<lines;
+    out.close();
+    if(out) {
+        std::filesystem::rename(temp,plugin_dir/"config.ini",error);
+        if(!error)return true;
+    }
+    std::filesystem::remove(temp,error);
+    return false;
+}
+
 void read_config() {
     OANS_TRACE_SCOPE();
     config={};std::ifstream in(plugin_dir/"config.ini");std::string line;
@@ -866,6 +938,13 @@ void read_config() {
         std::string key=line.substr(0,p),v=line.substr(p+1);
         key.erase(std::remove_if(key.begin(),key.end(),[](unsigned char c){return std::isspace(c);}),key.end());
         bool yes=std::atoi(v.c_str())==1;
+        if(key=="native_zoom_wheel")config.native_zoom_wheel=yes;
+        if(key=="route_speed_kt") {
+            std::istringstream input(v);
+            int speed;
+            char extra;
+            if((input>>speed)&&!(input>>extra)&&speed>=5&&speed<=30)config.route_speed_kt=speed;
+        }
         if(key=="stand_name")config.simple_stand_names=v.find("complex")==std::string::npos;
         if(key=="stus_bar")config.status_bar=yes;
         if(key=="scale_button") {
@@ -949,6 +1028,7 @@ void bind_refs(bool aircraft_refs=true) {
         if(aircraft_backend)for(const auto& n:aircraft_backend->bindings)refs.erase(n.first);
         fms_port.select(selected?selected->make_fms():nullptr);
         aircraft_backend=selected;profile_ok=aircraft_ok=false;profile::current={};
+        update_zoom_menu();
         for(auto& view:views)set_magknight_ranges(view,three_stage_nd());
         fms_bind_at=0;fms_generation_seen=0;model_check_at=0;
     }
@@ -1033,7 +1113,7 @@ void diagnostics() {
         const auto box=oans_hit_box(side);
         f<<"ND_state side="<<side<<" enabled="<<nd_on[side]<<" blocked="<<nd_blocked(side)<<'\n';
         f<<"OANS_switch side="<<side<<" visible="<<(nd_overlay_blocked(side)[0]=='\0'&&oans_switch_visible(side))<<" checked="<<(three_stage_nd()?nd_on[side]==2:bool(nd_on[side]))
-         <<" display_mode="<<nd_on[side]
+         <<" display_mode="<<nd_on[side]<<" overlay_available="<<(nd_overlay_blocked(side)[0]=='\0')
          <<" bounds="<<box.l<<','<<box.b<<','<<box.r<<','<<box.t<<" physical_aspect="<<nd_aspect(side)
          <<" vertical_offset_px="<<oans_vertical_offset<<" horizontal_offset_px="<<oans_horizontal_offset<<'\n';
     }
@@ -1061,6 +1141,9 @@ void inspect_model() {
     char icao[32]={};if(dr("icao").id)XPLMGetDatab(dr("icao").id,icao,0,31);
     std::string profile_error;
     const std::string aircraft_icao(icao);
+    zoom_profile=efis_zoom::inspect(aircraft_dir,aircraft_backend?aircraft_backend->id:"",aircraft_icao);
+    if(aircraft_backend && std::strcmp(aircraft_backend->id,"toliss")==0 && (aircraft_icao=="A320"||aircraft_icao=="A20N"))
+        log(zoom_profile.installed()?"A320 EFIS ZOOM detected":"A320 EFIS ZOOM absent or incomplete, using legacy ND controls");
     const auto envelope=aircraft_geometry::load_envelope(aircraft_backend?aircraft_backend->id:"",aircraft_icao,std::filesystem::u8path(path));
     runway_advisory.set_envelope(envelope);
     log("RWY AHEAD envelope family="+std::string(aircraft_backend?aircraft_backend->id:"NONE")+
@@ -1190,13 +1273,6 @@ int oans_ecam_phase=0;
 void update_magknight_range() {
     if(!three_stage_nd()||!aircraft_ok) {mk_range_control.reset();return;}
     const bool ground=value("ground",0)>0||value("ground",1)>0||value("ground",2)>0;
-    if(!config.zoom_buttons) {
-        mk_range_control.reset();
-        if(!ground&&dr("ground").numeric(2)) {
-            nd_on[0]=nd_on[1]=0;oans_arc[0]=oans_arc[1]=false;
-        }
-        return;
-    }
     const auto& selector=dr("mk_range_selector");
     const bool valid=dr("ground").numeric(2)&&selector.numeric()&&selector.writable&&(selector.type&xplmType_Int);
     const double raw=value("mk_range_selector",0,-1);
@@ -1283,7 +1359,7 @@ void display_airport(int id) {
 }
 UiModel ui_model() {
     UiModel m;m.index_ready=index_ready;m.profile=profile_ok;m.manual=manual_airport;
-    m.bottom_inset=status_bar_height();m.scale_button=config.zoom_buttons&&!config.test;
+    m.bottom_inset=status_bar_height();m.scale_button=zoom_uses_buttons()&&!config.test;
     m.database=airport_database_status;
     m.status=status;
     const auto& plan=fms_port.plan();m.fms_status=fms_port.status();
@@ -1330,8 +1406,8 @@ void ui_action(int id,UiAction action,int arg=0) {
         case UiAction::nearest:nearest_airport();s.panel=Panel::closed;break;
         case UiAction::runway_previous:select_runway(runway_index-1);break;
         case UiAction::runway_next:select_runway(runway_index+1);break;
-        case UiAction::zoom_in:if(config.zoom_buttons)zoom(s,true);break;
-        case UiAction::zoom_out:if(config.zoom_buttons)zoom(s,false);break;
+        case UiAction::zoom_in:if(zoom_uses_buttons())zoom(s,true);break;
+        case UiAction::zoom_out:if(zoom_uses_buttons())zoom(s,false);break;
         case UiAction::center:s.follow=true;break;
         case UiAction::add_cross:if(s.crosses.size()<100)s.crosses.push_back(s.context_world);break;
         case UiAction::add_flag:if(s.flags.size()<100)s.flags.push_back(s.context_world);break;
@@ -1940,27 +2016,13 @@ void render_rect(double l,double b,double width,double height,int id,bool nd) {
     if(nd&&config.test)glDisable(GL_SCISSOR_TEST);
     map_text=true;
     if(!nd||nd_on[id])draw_map(id,nd);
-    if(nd&&a350_ui&&oans_switch_visible(id)&&three_stage_nd()) {
-        const auto box=oans_hit_box(id);
-        const float edge[]={.55f,.55f,.55f},fill[]={.08f,.08f,.08f};
-        rect(box.l,box.b,box.r,box.t,edge);rect(box.l+1/nd_aspect(id),box.b+1,box.r-1/nd_aspect(id),box.t-1,fill);
-        const double x=(box.l+box.r)*.5,y=(box.b+box.t)*.5,a=nd_aspect(id);
-        if(nd_on[id]==1) {
-            for(int k=0;k<24;++k) {
-                const double p=k*2*pi/24,q=(k+1)*2*pi/24;
-                line({x+5*std::cos(p)/a,y+5*std::sin(p)}, {x+5*std::cos(q)/a,y+5*std::sin(q)},white,1.3);
-            }
-        } else if(nd_on[id]==2) {
-            line({x-6/a,y},{x-2/a,y-4},green,2);
-            line({x-2/a,y-4},{x+6/a,y+5},green,2);
-        }
-    } else if(nd&&a350_ui&&oans_switch_visible(id)) {
+    if(nd&&a350_ui&&oans_switch_visible(id)) {
         if(!map_font.upload(XPLMGenerateTextureNumbers,XPLMBindTexture2d))
             throw std::runtime_error("A350 checkbox font atlas upload failed");
         XPLMSetGraphicsState(0,1,0,0,1,0,0);XPLMBindTexture2d(map_font.texture(),0);
         glPushMatrix();glTranslated(oans_horizontal_offset,-oans_vertical_offset+oans_aircraft_y_shift(id),0);
         glTranslated(oans_base_box.r,0,0);glScaled(1/render_aspect,1,1);glTranslated(-oans_base_box.r,0,0);
-        draw_a350_vertices(a350_ui->oans_switch(nd_on[id]!=0,three_stage_nd()&&nd_on[id]==1).vertices,render_gain);
+        draw_a350_vertices(a350_ui->oans_switch(nd_on[id]!=0).vertices,render_gain);
         glPopMatrix();graphics();
     }
     if(!nd||advisory_display_available(id,false))draw_advisory(id);
@@ -1992,7 +2054,8 @@ const char* nd_overlay_blocked(int side,bool ignore_range) {
             if(oans_arc[side]&&key=="mode"+std::to_string(side))return 3.0;
             return aircraft_data.value(key,index,fallback);
         },aircraft_data.numeric};
-    if(!ignore_range&&wheel_controls_native_range()&&aircraft_backend->range_selector) {
+    // Magknight holds its shared selector at 1 during OANS. Its backend checks NM.
+    if(!ignore_range&&!three_stage_nd()&&wheel_controls_native_range()&&aircraft_backend->range_selector) {
         const auto selector=aircraft_backend->range_selector(side);
         if(value(selector.key,0,-1)>0)return "SET MINIMUM PHYSICAL ND RANGE";
     }
@@ -2151,6 +2214,7 @@ void update_click_projection() {
     OANS_TRACE_SCOPE();
     click_update_at=XPLMGetElapsedTime();
     click_inverse[0].reset();click_inverse[1].reset();
+    for(auto& side:efis_inverse)for(auto& plane:side)plane.reset();
     click_camera_gap=-1;
     click_world_used={};click_acf_used={};click_projection_used={};
     click_window_size[0]=click_window_size[1]=0;
@@ -2177,17 +2241,40 @@ void update_click_projection() {
     if(ww<100||wh<100||r<=l||t<=b||std::abs(p[15])>1e-6)return;
     // Require a single main viewport. Multi-monitor and VR need their own camera mapping.
     double sx=(r-l)/ww,sy=(t-b)/wh;if(std::abs(sx-sy)>.03)return;
+    const auto project=[&](const std::array<double,3>& v,Vec2& out) {
+        double e[4]={},c[4]={};
+        for(int row=0;row<4;++row) {e[row]=a[12+row];for(int j=0;j<3;++j)e[row]+=a[j*4+row]*v[j];}
+        for(int row=0;row<4;++row)for(int j=0;j<4;++j)c[row]+=p[j*4+row]*e[j];
+        if(!(c[3]>.001))return false;
+        out={l+(c[0]/c[3]*.5+.5)*(r-l),b+(c[1]/c[3]*.5+.5)*(t-b)};
+        return std::isfinite(out.x)&&std::isfinite(out.y);
+    };
+    // Project the skirt and grip separately. A330_cockpit has no attachment
+    // offset. Convert its 162 degree local X rotation to the panel normal.
+    if(zoom_profile.projected_wheel())for(int side=0;side<2;++side)for(int plane=0;plane<2;++plane) {
+        const double angle=72.000168*3.141592653589793/180;
+        const double x=zoom_profile.a330_geometry?(side?.15654:-.15654):(side?.16472:-.16562);
+        const double base_y=zoom_profile.a330_geometry?.84378+3.28*.3048:4.4*.3048+.34601;
+        const double base_z=zoom_profile.a330_geometry?1.90321-zoom_profile.cg_z_ft*.3048:-33.25*.3048-4.40508;
+        const double depth=(zoom_profile.a330_geometry?0:.00569)+(plane?.01325:.0023);
+        const double radius=plane?.009:.012;
+        std::array<Vec2,4> q;
+        bool valid=true;
+        for(int k=0;k<4;++k) {
+            const double z=(zoom_profile.a330_geometry?0:-.03878)+(k<2?-radius:radius);
+            valid=valid&&project({x+((k==0||k==3)?-radius:radius),
+                base_y+depth*std::cos(angle)-z*std::sin(angle),
+                base_z+depth*std::sin(angle)+z*std::cos(angle)},q[k]);
+        }
+        if(valid)if(auto hom=Homography::quad(q))efis_inverse[side][plane]=hom->inverse();
+    }
     for(int side=0;side<2;++side)if(nd_wheel_available(side)) {
         std::array<Vec2,4> q;bool valid=true;
         for(int k=0;k<4;++k) {
             const auto full=nd_corners(side);
             const auto v=three_stage_nd()?magknight::display::corner(full,k,nd_on[side],nd_half_right(side)):
                 std::array<double,3>{full[k][0],full[k][1],full[k][2]};
-            double e[4]={},c[4]={};
-            for(int row=0;row<4;++row) {e[row]=a[12+row];for(int j=0;j<3;++j)e[row]+=a[j*4+row]*v[j];}
-            for(int row=0;row<4;++row)for(int j=0;j<4;++j)c[row]+=p[j*4+row]*e[j];
-            if(c[3]<.001) {valid=false;break;}
-            q[k]={l+(c[0]/c[3]*.5+.5)*(r-l),b+(c[1]/c[3]*.5+.5)*(t-b)};
+            if(!project(v,q[k])) {valid=false;break;}
         }
         if(valid) {click_quad[side]=q;auto hom=Homography::quad(q);if(hom)click_inverse[side]=hom->inverse();}
     }
@@ -2215,11 +2302,10 @@ void pointer(int id,Vec2 p,Vec2 pixels,XPLMMouseStatus action,bool allow_actions
                 const bool toggle=!g.moved&&oans_hit_box(id).contains(p);
                 release_input();
                 if(toggle) {
-                    if(three_stage_nd()&&nd_on[id])nd_on[id]=nd_on[id]==1?2:1;
-                    else toggle_nd(id);
+                    toggle_nd(id);
                     s.menu=false;
-                    status=!nd_on[id]?"OANS MAP OFF":three_stage_nd()?
-                        (nd_on[id]==1?"OANS ND HALF DISPLAY":"OANS ND FULL DISPLAY"):"OANS MAP ON";}
+                    status=nd_on[id]?"OANS MAP ON":"OANS MAP OFF";
+                }
             }
             return;
         }
@@ -2289,7 +2375,13 @@ int overlay_click(XPLMWindowID,int x,int y,XPLMMouseStatus action,void*) {
     if(action==xplm_MouseDown&&input_owner>=0&&input_owner<2)release_input();
     return 0;
 }
+// The Falcon display cannot pan. Let X-Plane start camera drags even
+// when the initial right-button press lands inside the map hitbox.
+bool pass_right_to_camera() {
+    return aircraft_backend&&std::strcmp(aircraft_backend->id,"falcon8x")==0;
+}
 int overlay_right(XPLMWindowID,int x,int y,XPLMMouseStatus action,void*) {
+    if(pass_right_to_camera())return 0;
     OANS_TRACE_SCOPE();OANS_TRACE("Mouse x="+std::to_string(x)+" y="+std::to_string(y)+" action="+std::to_string(action));
     if(captured_view>=0&&captured_view<2&&action!=xplm_MouseDown) {
         Vec2 p;const int id=captured_view;
@@ -2316,6 +2408,7 @@ void ui_key(XPLMWindowID w,char key,XPLMKeyFlags flags,char,void*,int losing) {
     else if(std::isalnum(static_cast<unsigned char>(key))||key==' ')ui_action(id,UiAction::character,key);
 }
 XPLMCursorStatus cursor_noop(XPLMWindowID,int,int,void*) {return xplm_CursorDefault;}
+void close_oans_from_wheel(int side);
 bool scroll_native_nd_range(int side,int clicks) {
     if(!aircraft_backend->range_selector)return false;
     const auto selector=aircraft_backend->range_selector(side);
@@ -2330,7 +2423,13 @@ bool scroll_native_nd_range(int side,int clicks) {
         for(int step=0;step<std::abs(start-target);++step)XPLMCommandOnce(command);
         return true;
     }
-    return ref.set_detent(target);
+    if(!ref.set_detent(target))return false;
+    if(three_stage_nd()&&target>1&&mk_range_control.active) {
+        // A shared ND range change must not be consumed as an OANS zoom on the next frame.
+        mk_range_control.reset();
+        for(int id=0;id<2;++id)if(nd_on[id])close_oans_from_wheel(id);
+    }
+    return true;
 }
 void close_oans_from_wheel(int side) {
     if(input_owner==side||captured_view==side)release_input();
@@ -2339,9 +2438,71 @@ void close_oans_from_wheel(int side) {
     views[side].menu=false;
     status="OANS MAP OFF";
 }
+namespace efis {
+int sides[]={0,1};
+XPLMDataRef refs[3]{};
+bool active() {
+    if(!enabled||!efis_available()||!aircraft_ok||!profile_ok||config.test||
+       !refs[0]||!refs[1]||!refs[2])return false;
+    for(int side=0;side<2;++side) {
+        const auto& r=dr(aircraft_backend->range_selector(side).key);
+        if(!r.writable||!(r.type&(xplmType_Int|xplmType_Float|xplmType_Double)))return false;
+    }
+    return true;
+}
+float ready(void*) {return active()?1.f:0.f;}
+float read_range(void* context) {
+    if(!active())return 0;
+    const int side=*static_cast<int*>(context);
+    const double native=value(aircraft_backend->range_selector(side).key,0,0);
+    if(native!=0||!nd_on[side])return static_cast<float>(native);
+    return -1.f-static_cast<float>(zoom_index(views[side]));
+}
+void write_range(void* context,float requested) {
+    if(!active()||!std::isfinite(requested))return;
+    const int side=*static_cast<int*>(context);
+    const int step=static_cast<int>(std::round(std::clamp(requested,-5.f,5.f)));
+    const auto& native=dr(aircraft_backend->range_selector(side).key);
+    const int target=std::max(0,step);
+    if(native.get(0,-1)!=target&&!native.set_detent(target))return;
+    if(step>=0) {
+        if(nd_on[side])close_oans_from_wheel(side);
+        return;
+    }
+    if(!nd_on[side])toggle_nd(side);
+    auto& view=views[side];
+    reset_zoom(view);
+    for(int i=-1;i>step;--i)zoom(view,true);
+}
+void install() {
+    const char* names[]={"calibra/efis/range_capt","calibra/efis/range_fo","calibra/efis/ready"};
+    for(int i=0;i<3;++i) {
+        void* context=i<2?&sides[i]:nullptr;
+        refs[i]=XPLMRegisterDataAccessor(names[i],xplmType_Float,i<2,nullptr,nullptr,
+            i<2?read_range:ready,i<2?write_range:nullptr,nullptr,nullptr,nullptr,nullptr,
+            nullptr,nullptr,nullptr,nullptr,context,context);
+        if(!refs[i])log(std::string("EFIS registration failed: ")+names[i]);
+    }
+}
+void uninstall() {
+    for(auto& ref:refs)if(ref){XPLMUnregisterDataAccessor(ref);ref=nullptr;}
+}
+}
 int overlay_wheel(XPLMWindowID,int x,int y,int wheel,int clicks,void*) {
     OANS_TRACE_SCOPE();
     if(wheel!=0||clicks==0)return 0;
+    if(zoom_profile.projected_wheel()&&efis::active())for(int side=0;side<2;++side) {
+        for(const auto& inverse:efis_inverse[side])if(inverse) {
+            const auto uv=inverse->map({double(x),double(y)});
+            if(!(std::hypot(uv.x-.5,uv.y-.5)<=.5))continue;
+            // Native zero represents both 10 NM and every OANS scale.
+            // Consume one detent before the stock manipulator sees the event.
+            auto* context=&efis::sides[side];
+            const float current=efis::read_range(context);
+            efis::write_range(context,current+(clicks>0?1.f:-1.f));
+            return 1;
+        }
+    }
     for(int id=0;id<2;++id) {
         Vec2 p;
         if(!nd_point(id,x,y,p,false,true)||(oans_switch_visible(id)&&oans_hit_box(id).contains(p)))continue;
@@ -2349,28 +2510,24 @@ int overlay_wheel(XPLMWindowID,int x,int y,int wheel,int clicks,void*) {
         const bool overlay_available=nd_overlay_available(id);
         if(!nd_on[id]||!overlay_available) {
             if(!wheel_enters_oans()||config.test)continue;
-            const bool at_minimum=overlay_available&&
-                (!three_stage_nd()||value("mk_range_selector",0,-1)==0)&&
+            const bool at_minimum=overlay_available&&(!three_stage_nd()||magknight_can_open())&&
                 (!ff767_nd()||ff767::minimum_nd_range(aircraft_data,id));
             if(!at_minimum||clicks<0) {
                 if(wheel_controls_native_range()&&scroll_native_nd_range(id,clicks)) {
                     if(nd_on[id])close_oans_from_wheel(id);
-                    // The 787 uses a shared physical selector for both NDs.
-                    if(three_stage_nd()&&nd_on[1-id])close_oans_from_wheel(1-id);
                     return 1;
                 }
                 continue;
             }
             toggle_nd(id);
             if(!nd_on[id])continue;
-            if(three_stage_nd())nd_on[id]=2;
             reset_zoom(view);
             status="OANS MAP ON";
             return 1;
         }
         if(p.y<status_bar_height())return 1;
         p.y-=status_bar_height();
-        if(!config.test&&!scroll_nd_dropdown(view,ui_model(),p,clicks)&&!config.zoom_buttons) {
+        if(!config.test&&!scroll_nd_dropdown(view,ui_model(),p,clicks)&&!zoom_uses_buttons()) {
             for(int i=0;i<std::abs(std::clamp(clicks,-10,10));++i) {
                 if(zoom(view,clicks>0))continue;
                 if(wheel_enters_oans()&&clicks<0&&i==0)close_oans_from_wheel(id);
@@ -2429,6 +2586,7 @@ int popup_click(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
     return 1;
 }
 int popup_right(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
+    if(pass_right_to_camera())return 0;
     OANS_TRACE_SCOPE();OANS_TRACE("Mouse x="+std::to_string(x)+" y="+std::to_string(y)+" action="+std::to_string(action));
     if(!enabled)return 1;
     if(captured_view==2&&action!=xplm_MouseDown) {
@@ -2443,7 +2601,7 @@ int popup_wheel(XPLMWindowID w,int x,int y,int wheel,int clicks,void*) {
     OANS_TRACE_SCOPE();
     if(!enabled)return 1;
     Vec2 p;if(wheel==0&&popup_point(w,x,y,p)&&p.y>=status_bar_height()&&
-        !scroll_nd_dropdown(views[2],ui_model(),{p.x,p.y-status_bar_height()},clicks)&&!config.zoom_buttons)
+        !scroll_nd_dropdown(views[2],ui_model(),{p.x,p.y-status_bar_height()},clicks)&&!zoom_uses_buttons())
         for(int i=0;i<std::abs(std::clamp(clicks,-10,10));++i)zoom(views[2],clicks>0);
     return 1;
 }
@@ -2652,7 +2810,7 @@ int test_wheel(XPLMWindowID w,int x,int y,int,int clicks,void*) {
     }
     return 1;
 }
-const Box route_field{20,144,620,184},route_nd{20,88,213,124},
+const Box route_field{20,144,406,184},route_speed_field{552,144,620,184},route_nd{20,88,213,124},
     route_plan_button{223,88,416,124},route_auto_taxi{426,88,620,124};
 bool taxi_active() {return auto_taxi.state!=AutoTaxi::State::off;}
 void release_btv_brakes() {
@@ -2824,6 +2982,7 @@ void write_taxi_controls(const TaxiControl& control,double elapsed=0) {
     XPLMSetDatavf(taxi_refs.throttle.id,power.data(),0,taxi_refs.engine_count);
     XPLMSetDataf(taxi_refs.left_brake.id,static_cast<float>(control.brake));
     XPLMSetDataf(taxi_refs.right_brake.id,static_cast<float>(control.brake));
+    if(taxi_refs.magknight)taxi_refs.magknight_brakes_written=true;
 }
 void release_auto_taxi() {
     if(taxi_refs.owned) {
@@ -2831,13 +2990,14 @@ void release_auto_taxi() {
             std::array<float,16> idle{};
             XPLMSetDatavf(taxi_refs.throttle.id,idle.data(),0,taxi_refs.toliss?5:taxi_refs.engine_count);
         }
-        if(taxi_refs.brake_override.get()==1) {
+        const auto brake_override=taxi_refs.brake_override.get();
+        if(brake_override==1||(taxi_refs.magknight_brakes_written&&brake_override==0)) {
             XPLMSetDataf(taxi_refs.left_brake.id,0);
             XPLMSetDataf(taxi_refs.right_brake.id,0);
         }
         if(taxi_refs.toliss&&taxi_refs.steer_override.get()==1)XPLMSetDataf(taxi_refs.steer.id,0);
         for(const Ref* ref:{&taxi_refs.steer_override,&taxi_refs.brake_override,&taxi_refs.throttle_override})
-            if(ref->id&&ref->get()==1)XPLMSetDatai(ref->id,0);
+            if(ref->id&&!taxi_refs.aircraft_owns_override(*ref)&&ref->get()==1)ref->set_detent(0);
     }
     taxi_refs={};auto_taxi={};taxi_message={};
 }
@@ -2846,11 +3006,36 @@ bool bind_taxi_controls() {
     r={};
     if(aircraft_backend&&std::strcmp(aircraft_backend->id,"toliss")==0)r.parking.bind("AirbusFBW/ParkBrake");
     r.toliss=r.parking.numeric();
-    r.steer_override.bind(r.toliss?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer");
-    r.brake_override.bind(r.toliss?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes");
-    if(!r.toliss)r.throttle_override.bind("sim/operation/override/override_throttles");
-    for(const Ref* ref:{&r.steer_override,&r.brake_override,&r.throttle_override})
-        if((!r.toliss||ref!=&r.throttle_override)&&(!ref->writable||!(ref->type&xplmType_Int)||ref->get()!=0))return false;
+    r.zibo=aircraft_backend&&std::strcmp(aircraft_backend->id,"zibo")==0;
+    r.magknight=aircraft_backend&&std::strcmp(aircraft_backend->id,"magknight")==0;
+    if(r.zibo) {
+        // Zibo owns the simulator overrides. Its external-control switches
+        // release the corresponding outputs for plugins without clearing them.
+        r.zibo_sim_overrides[0].bind("sim/operation/override/override_wheel_steer");
+        r.zibo_sim_overrides[1].bind("sim/operation/override/override_toe_brakes");
+        r.zibo_sim_overrides[2].bind("sim/operation/override/override_throttles");
+        r.steer_override.bind("laminar/B738/nosewheel_steer_override");
+        r.brake_override.bind("laminar/B738/toe_brake_override");
+        r.throttle_override.bind("laminar/B738/throttle_override");
+        r.parking.bind("laminar/B738/parking_brake_pos");
+    } else {
+        r.steer_override.bind(r.toliss?"AirbusFBW/TillerInputOverride":"sim/operation/override/override_wheel_steer");
+        r.brake_override.bind(r.toliss?"AirbusFBW/BrakePedalInputOverride":"sim/operation/override/override_toe_brakes");
+        if(!r.toliss)r.throttle_override.bind("sim/operation/override/override_throttles");
+    }
+    const int override_types=r.zibo?xplmType_Int|xplmType_Float|xplmType_Double:xplmType_Int;
+    for(const Ref* ref:{&r.steer_override,&r.brake_override,&r.throttle_override}) {
+        if(r.toliss&&ref==&r.throttle_override)continue;
+        // Magknight keeps steering and throttle overridden. Its outputs can be
+        // updated in the flight loop while the aircraft retains both switches.
+        const bool aircraft_owned=r.aircraft_owns_override(*ref);
+        if(!(ref->type&override_types)||(!aircraft_owned&&!ref->writable)||ref->get()!=(aircraft_owned?1:0)) {
+            log(std::string("Auto taxi: ")+(ref==&r.steer_override?"steering":ref==&r.brake_override?"brake":"throttle")+
+                " override unavailable or occupied (type="+std::to_string(ref->type)+
+                ", writable="+std::to_string(ref->writable)+", value="+std::to_string(ref->get())+")");
+            return false;
+        }
+    }
     r.steer.bind(r.toliss?"AirbusFBW/TillerOvrdValue":"sim/flightmodel2/gear/tire_steer_command_deg");
     r.steer_actual.bind("sim/flightmodel2/gear/tire_steer_actual_deg");
     r.left_brake.bind(r.toliss?"AirbusFBW/BrakePedalInputLeft":"sim/cockpit2/controls/left_brake_ratio");
@@ -2868,7 +3053,7 @@ bool bind_taxi_controls() {
     r.running.bind("sim/flightmodel2/engines/engine_is_burning_fuel");
     r.n1.bind("sim/flightmodel2/engines/N1_percent");
     r.lever.bind("sim/flightmodel/engine/ENGN_thro");
-    if(!r.toliss) {
+    if(!r.toliss&&!r.zibo) {
         r.parking.bind("sim/flightmodel/controls/parkbrake");
         r.parking_valve.bind("sim/cockpit2/controls/park_brake_valve");
     }
@@ -2898,12 +3083,29 @@ bool bind_taxi_controls() {
     return r.gear>=0&&std::isfinite(r.wheelbase)&&r.wheelbase>1&&r.max_steering>=5;
 }
 bool taxi_data_valid() {
-    if(taxi_refs.owned&&(taxi_refs.steer_override.get()!=1||taxi_refs.brake_override.get()!=1||
+    if(taxi_refs.zibo&&std::any_of(taxi_refs.zibo_sim_overrides.begin(),taxi_refs.zibo_sim_overrides.end(),
+        [](const Ref& ref){return ref.get()!=1;}))return false;
+    if(taxi_refs.magknight&&(taxi_refs.steer_override.get()!=1||taxi_refs.throttle_override.get()!=1))return false;
+    if(taxi_refs.owned&&!taxi_refs.zibo&&!taxi_refs.magknight&&(taxi_refs.steer_override.get()!=1||taxi_refs.brake_override.get()!=1||
        (!taxi_refs.toliss&&taxi_refs.throttle_override.get()!=1)))return false;
     return taxi_position_ready()&&dr("speed").numeric()&&dr("psi").numeric()&&value("ground",taxi_refs.gear)>0&&
         value("paused")==0&&taxi_refs.replay.get()==0&&taxi_refs.time_scale.get()==1&&
         std::isfinite(value("speed"))&&value("speed")>=0&&std::isfinite(value("psi"))&&
         std::isfinite(taxi_refs.yaw_rate.get())&&std::isfinite(taxi_refs.steer_actual.get(taxi_refs.gear));
+}
+bool check_taxi_control(bool renew) {
+    if(taxi_refs.magknight) {
+        // The aircraft resets the toe-brake override between our flight loops.
+        const auto& brake=taxi_refs.brake_override;
+        const auto value=brake.get();
+        return value==1||(renew&&value==0&&brake.set_detent(1)&&brake.get()==1);
+    }
+    if(!taxi_refs.zibo)return true;
+    for(const Ref* ref:{&taxi_refs.steer_override,&taxi_refs.brake_override,&taxi_refs.throttle_override}) {
+        const auto value=ref->get();
+        if(value!=1&&!(renew&&value==0&&ref->set_detent(1)&&ref->get()==1))return false;
+    }
+    return true;
 }
 constexpr double taxi_idle_lever_limit=.04;
 bool taxi_levers_within(double forward_limit) {
@@ -2967,9 +3169,9 @@ std::optional<double> taxi_peak_n1() {
 }
 bool acquire_auto_taxi(double n1,XPLMCommandRef release_parking=nullptr,bool rolling=false) {
     for(const Ref* ref:{&taxi_refs.steer_override,&taxi_refs.brake_override,&taxi_refs.throttle_override})
-        if(ref->id)XPLMSetDatai(ref->id,1);
+        if(ref->id&&!taxi_refs.aircraft_owns_override(*ref))ref->set_detent(1);
     taxi_refs.owned=true;
-    if(!taxi_data_valid()) {
+    if(!taxi_data_valid()||!check_taxi_control(false)) {
         release_auto_taxi();taxi_message={"Unable to take taxi control.","无法接管自动滑行操纵。"};return false;
     }
     taxi_message={};
@@ -3089,7 +3291,7 @@ void toggle_auto_taxi() {
     const double heading=value("psi");
     const bool painted=draft.painted_points.size()>1;
     const auto release_parking=parked?XPLMFindCommand(taxi_refs.toliss?"toliss_airbus/park_brake_release":
-        "sim/flight_controls/park_brake_release"):nullptr;
+        taxi_refs.zibo?"laminar/B738/push_button/park_brake_on_off":"sim/flight_controls/park_brake_release"):nullptr;
     if(parked&&!release_parking) {
         taxi_message={"Parking brake release command unavailable.","驻车刹车解除指令不可用。"};return;
     }
@@ -3106,7 +3308,7 @@ void toggle_auto_taxi() {
         taxi_message={"Align with the route and check for tight reversals.",
             "请对准路线方向，并检查前方是否含急掉头。"};return;
     }
-    if(!painted&&!controller.track_on_pavement([&](Vec2 p){return taxi_capture_on_pavement(*data,p);})) {
+    if(!painted&&!controller.track_on_pavement([&](Vec2 p){return on_airport_pavement(*data,p);})) {
         taxi_message={"The remaining taxi route leaves the pavement.","剩余滑行路线超出道面。"};return;
     }
     auto_taxi=std::move(controller);
@@ -3129,14 +3331,32 @@ void update_auto_taxi(double elapsed) {
     // Allow the levers to return to idle after a rolling handoff. Once there,
     // forward lever movement again counts as a manual takeover.
     if(levers_idle)taxi_refs.waiting_for_idle=false;
-    if(!taxi_data_valid()||
-       !(levers_idle||(taxi_refs.waiting_for_idle&&taxi_levers_within(BtvTaxiHandoff::lever_limit)))) {
+    const bool levers_valid=levers_idle||(taxi_refs.waiting_for_idle&&taxi_levers_within(BtvTaxiHandoff::lever_limit));
+    const bool controls_valid=taxi_data_valid()&&(!levers_valid||check_taxi_control(true));
+    if(!controls_valid||!levers_valid) {
+        if(taxi_refs.zibo) {
+            std::ostringstream detail;
+            detail<<"Auto taxi Zibo disconnect: position="<<taxi_position_ready()
+                  <<" ground="<<value("ground",taxi_refs.gear)<<" speed="<<value("speed")
+                  <<" heading="<<value("psi")<<" yaw_rate="<<taxi_refs.yaw_rate.get()
+                  <<" wheel="<<taxi_refs.steer_actual.get(taxi_refs.gear)
+                  <<" paused="<<value("paused")<<" replay="<<taxi_refs.replay.get()
+                  <<" time_scale="<<taxi_refs.time_scale.get()
+                  <<" Zibo overrides="<<taxi_refs.steer_override.get()<<','<<taxi_refs.brake_override.get()<<','<<taxi_refs.throttle_override.get()
+                  <<" X-Plane overrides="<<taxi_refs.zibo_sim_overrides[0].get()<<','<<taxi_refs.zibo_sim_overrides[1].get()<<','
+                  <<taxi_refs.zibo_sim_overrides[2].get()<<" thrust levers=";
+            for(int i=0;i<taxi_refs.engine_count;++i)detail<<' '<<taxi_refs.lever.get(i);
+            log(detail.str());
+        }
         release_auto_taxi();
-        taxi_message={"Auto taxi disengaged. Take control.","自动滑行已退出，请接管。"};return;
+        taxi_message=controls_valid?RouteMessage{"Thrust lever moved. Auto taxi off.","检测到油门杆离开慢车，自动滑行已退出。"}:
+            RouteMessage{"Auto taxi disengaged. Take control.","自动滑行已退出，请接管。"};
+        return;
     }
     const auto n1=taxi_peak_n1();
     if(taxi_refs.parking_release_time>0) {
         const bool parked=taxi_parking_brake_set();
+        if(taxi_refs.zibo||taxi_refs.magknight)write_taxi_controls({0,0,1,0},elapsed);
         if(!parked)taxi_refs.parking_release_time=0;
         else taxi_refs.parking_release_time-=std::max(0.0,elapsed);
         if(parked&&taxi_refs.parking_release_time<=0) {
@@ -3154,7 +3374,7 @@ void update_auto_taxi(double elapsed) {
         } else if(!taxi_airport)auto_taxi.stop(true);
     }
     const auto position=taxi_airport?local(value("lat"),value("lon"),taxi_airport->lat,taxi_airport->lon):Vec2{};
-    auto control=auto_taxi.update(position,value("psi"),taxi_refs.yaw_rate.get(),value("speed"),elapsed,taxi_refs.wheelbase,taxi_refs.max_steering);
+    auto control=auto_taxi.update(position,value("psi"),taxi_refs.yaw_rate.get(),value("speed"),elapsed,taxi_refs.wheelbase,taxi_refs.max_steering,config.route_speed_kt*kt);
     control.throttle=n1?taxi_refs.n1_governor.constrain(control.throttle,*n1,elapsed):0;
     write_taxi_controls(control,elapsed);
     if(!taxi_refs.n1_fault.english.empty()) {
@@ -3247,7 +3467,24 @@ unsigned popup_mouse_buttons() {
 }
 unsigned popup_edit_buttons=0;
 void blur_btv_field();
+void finish_speed_edit() {
+    if(!speed_focused)return;
+    // Only up to two ASCII digits can enter this field.
+    if(!route_speed_edit.empty()) {
+        const int value=std::stoi(route_speed_edit);
+        if(value>=5&&value<=30&&value!=config.route_speed_kt) {
+            if(save_config_setting("route_speed_kt","route_speed_kt="+std::to_string(value)+"\n"))
+                config.route_speed_kt=value;
+            else {
+                log("Could not save route_speed_kt setting");
+                route_message={"Cannot save speed. Check config.ini permissions.","限速未更改，请检查 config.ini 写入权限。"};
+            }
+        }
+    }
+    speed_focused=false;
+}
 void blur_route_field() {
+    finish_speed_edit();
     route_focused=route_dragging=false;
     route_anchor=route_caret;
     if(route_window&&XPLMHasKeyboardFocus(route_window))XPLMTakeKeyboardFocus(nullptr);
@@ -3337,6 +3574,11 @@ void open_route_plan() {
     XPLMSetWindowIsVisible(route_window,1);
     XPLMBringWindowToFront(route_window);
 }
+#ifdef FALCON_EASY
+#include "../experiments/easy/falcon/live.inc"
+#elif defined(FALCON_G3000)
+#include "../experiments/g3000/falcon/live.inc"
+#endif
 void route_draw(XPLMWindowID w,void*) {
     update_route_title();
     DrawingState drawing_state(graphics,restore_graphics);
@@ -3376,6 +3618,10 @@ void route_draw(XPLMWindowID w,void*) {
         control(box,color);
         label(l+int(box.l)+8,b+int(box.b)+11,caption,active?active_text:color,int(box.r-box.l)-16,16);
     };
+    label(l+416,b+155,chinese?"直线限速 5-30 kt":"Max 5-30 kt",white,132,15);
+    control(route_speed_field,speed_focused?cyan:white);
+    const auto speed_text=speed_focused?route_speed_edit:std::to_string(config.route_speed_kt);
+    text(l+562,b+155,speed_text+(speed_focused&&!speed_replace?"|":""),speed_focused?cyan:white,50,16,false);
     control(route_field,route_focused?cyan:white);
     route_scroll_to_caret();
     size_t last=route_first;
@@ -3393,9 +3639,14 @@ void route_draw(XPLMWindowID w,void*) {
         const double caret_x=x+route_text_width(route_first,route_caret);
         line({caret_x,y-2},{caret_x,y+17},cyan);
     }
-    const bool nd_active=aircraft_ok&&route_plan,auto_taxi_active=taxi_active();
+    const bool auto_taxi_active=taxi_active();
+#ifdef FALCON_G3000
+    button(route_nd,chinese?"清空中屏路线":"Clear 3D route",bool(taxi3d::plan),!route_query.empty());
+#else
+    const bool nd_active=aircraft_ok&&route_plan;
     button(route_nd,nd_active?(chinese?"关闭 ND 路线":"Stop show"):
         (chinese?"显示在 ND":"Show on ND"),nd_active,aircraft_ok);
+#endif
     button(route_plan_button,chinese?"规划":"Plan",false);
     button(route_auto_taxi,auto_taxi_active?(chinese?"停止自动滑行":"Stop taxi"):(chinese?"自动滑行":"Auto taxi"),auto_taxi_active);
     int footer_y=b+68;
@@ -3408,16 +3659,35 @@ void route_draw(XPLMWindowID w,void*) {
     footer(taxi_message.text(chinese),auto_taxi_active?cyan:amber);
     footer(chinese?"支持常见分隔符，如 空格 - ,。通过ppos表示当前位置":
         "Separators: space, - and comma. ppos = current position.",white);
+#ifdef FALCON_G3000
+    footer(chinese?"有效路线自动显示在中屏，无需点击自动滑行。":"Valid routes appear automatically on the center MDU.",cyan);
+#else
     footer(chinese?"- 显示在 ND，如: [ZUCK] rw02l,b8-b a7 407":
         "- Show on ND: [ZUCK] rw02l,b8-b a7 407",aircraft_ok?cyan:disabled_text);
+#endif
     if(auto_taxi.state==AutoTaxi::State::holding)
         footer(chinese?"再次点击停止自动滑行可解除刹车。":"Click Stop taxi again to release brakes.",cyan);
     else
         footer(chinese?"- 规划，如: [ZUCK] ppos ... rw20l":"- Plan: [ZUCK] ppos ... rw20l",cyan);
 }
 void route_key_input(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key,void*,int losing) {
-    if(losing){route_focused=route_dragging=false;route_anchor=route_caret;return;}
-    if(!enabled||!route_focused||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
+    if(losing){finish_speed_edit();route_focused=route_dragging=false;route_anchor=route_caret;return;}
+    if(!enabled||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
+    if(speed_focused) {
+        if(key==27){speed_focused=false;blur_route_field();}
+        else if(key==13)blur_route_field();
+        else if(key==8||virtual_key==XPLM_VK_DELETE) {
+            if(speed_replace)route_speed_edit.clear();
+            else if(!route_speed_edit.empty())route_speed_edit.pop_back();
+            speed_replace=false;
+        } else if(key>='0'&&key<='9') {
+            if(speed_replace)route_speed_edit.clear();
+            speed_replace=false;
+            if(route_speed_edit.size()<2)route_speed_edit+=key;
+        }
+        return;
+    }
+    if(!route_focused)return;
     if(key==27){close_route_plan();return;}
     auto append=[&](const std::string& text) {
         bool changed=route_erase_selection();
@@ -3486,7 +3756,16 @@ int route_click(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
         }
         return 1;
     }
-    if(route_field.contains(p)) {
+    if(route_speed_field.contains(p)) {
+        if(input_owner>=0)release_input();
+        blur_btv_field();
+        XPLMTakeKeyboardFocus(w);
+        popup_edit_buttons=popup_mouse_buttons();
+        route_focused=route_dragging=false;
+        route_speed_edit=std::to_string(config.route_speed_kt);
+        speed_focused=speed_replace=true;
+    } else if(route_field.contains(p)) {
+        finish_speed_edit();
         if(input_owner>=0)release_input();
         XPLMTakeKeyboardFocus(w);
         popup_edit_buttons=popup_mouse_buttons();
@@ -3496,12 +3775,19 @@ int route_click(XPLMWindowID w,int x,int y,XPLMMouseStatus action,void*) {
     } else {
         blur_route_field();
         blur_btv_field();
+#ifdef FALCON_G3000
+        if(route_nd.contains(p)&&!route_query.empty()){
+            disarm_btv_taxi();route_query.clear();route_caret=route_anchor=route_first=0;
+            route_message={};taxi3d::reset_route();
+        }
+#else
         if(aircraft_ok&&route_nd.contains(p)) {
             if(route_plan) {
                 clear_route_plan();
                 route_message={"Route hidden from ND.","已在 ND 上隐藏路线。"};
             } else apply_route_plan();
         }
+#endif
         if(route_plan_button.contains(p))fill_route_gaps();
         if(route_auto_taxi.contains(p))toggle_auto_taxi();
     }
@@ -3515,13 +3801,13 @@ void blur_btv_field() {
     if(btv_window&&XPLMHasKeyboardFocus(btv_window))XPLMTakeKeyboardFocus(nullptr);
 }
 void update_popup_edit_focus() {
-    if(!route_focused&&!btv_form.focused)return;
+    if(!route_focused&&!speed_focused&&!btv_form.focused)return;
     const unsigned buttons=popup_mouse_buttons();
     // XPLM only delivers mouse callbacks inside our windows. An unhandled press
     // belongs to the simulator, the window decoration or another application.
     const bool other_click=(buttons&~popup_edit_buttons)!=0;
     popup_edit_buttons=buttons;
-    if(route_focused&&(other_click||!XPLMGetWindowIsVisible(route_window)))blur_route_field();
+    if((route_focused||speed_focused)&&(other_click||!XPLMGetWindowIsVisible(route_window)))blur_route_field();
     if(btv_form.focused&&(other_click||!XPLMGetWindowIsVisible(btv_window)))blur_btv_field();
 }
 int popup_right_click(XPLMWindowID,int,int,XPLMMouseStatus action,void*) {
@@ -3795,10 +4081,10 @@ void menu_action(void*,void* item) {
         case 10:open_panel(1,Panel::map_data);break;
         case 11:open_panel(0,Panel::airport);break;
         case 12:open_panel(1,Panel::airport);break;
-        case 13:if(config.zoom_buttons)zoom(views[0],true);break;
-        case 14:if(config.zoom_buttons)zoom(views[0],false);break;
-        case 15:if(config.zoom_buttons)zoom(views[1],true);break;
-        case 16:if(config.zoom_buttons)zoom(views[1],false);break;
+        case 13:if(zoom_uses_buttons())zoom(views[0],true);break;
+        case 14:if(zoom_uses_buttons())zoom(views[0],false);break;
+        case 15:if(zoom_uses_buttons())zoom(views[1],true);break;
+        case 16:if(zoom_uses_buttons())zoom(views[1],false);break;
         case 17:views[0].follow=true;break;
         case 18:views[1].follow=true;break;
         case 19:toggle_test_window();break;
@@ -3808,12 +4094,12 @@ void menu_action(void*,void* item) {
         case 20:case 21:case 22:case 24:case 25:case 26:case 27:case 28:case 29:case 31:case 32:case 33:case 34:case 35:case 36:case 37:case 38:case 39:case 40:case 41:case 42:case 44:case 45:case 46:case 47: {
             const auto zoom_choice=std::find(std::begin(zoom_mode_actions),std::end(zoom_mode_actions),action);
             const bool change_zoom_mode=zoom_choice!=std::end(zoom_mode_actions);
-            if(change_zoom_mode&&config.zoom_buttons)break;
+            const bool change_zoom=action==42||action==44||change_zoom_mode;
+            if(change_zoom_mode&&(native_range_knob()||config.zoom_buttons))break;
             release_input();
             const bool language=action==40||action==41;
             const bool detail=action>=34&&action<=39;
             const bool bar=action==22;
-            const bool change_zoom=action==42||action==44||change_zoom_mode;
             const bool cursor=action>=24&&action<=27;
             const bool mcdu2=action==28||action==31||action==33;
             const bool adsb=action==29;
@@ -3822,7 +4108,8 @@ void menu_action(void*,void* item) {
                 config.language=action==40?MenuLanguage::english:MenuLanguage::chinese;
                 update_language_menu();
             } else if(change_zoom) {
-                if(change_zoom_mode)config.zoom_mode=static_cast<ZoomMode>(zoom_choice-std::begin(zoom_mode_actions));
+                if(native_range_knob())config.native_zoom_wheel=action==44;
+                else if(change_zoom_mode)config.zoom_mode=static_cast<ZoomMode>(zoom_choice-std::begin(zoom_mode_actions));
                 else config.zoom_buttons=action==42;
                 update_zoom_menu();
             } else if(detail) {
@@ -3856,29 +4143,30 @@ void menu_action(void*,void* item) {
             current_surface.clear();
             surface_sample_at=0;
             surface_tracker.reset();
-            const std::string setting=language?"language":change_zoom?"zoom_mode":detail?"detail_quality":takeoff?"close_when_takeoff":adsb?"adsb_in":mcdu2?"fms_mcdu2_sampling":cursor?"cursor":bar?"stus_bar":"stand_name";
-            std::ifstream in(plugin_dir/"config.ini");std::string line,contents;
-            while(std::getline(in,line)) {
-                auto key=line.substr(0,line.find('='));
-                key.erase(std::remove_if(key.begin(),key.end(),[](unsigned char c){return std::isspace(c);}),key.end());
-                if(key!=setting&&!(change_zoom&&(key=="scale_button"||key=="zoom_input")))contents+=line+"\n";
-            }
-            in.close();
-            std::ofstream out(plugin_dir/"config.ini");
-            out<<contents;
-            if(change_zoom) {
+            const std::string setting=language?"language":change_zoom?(native_range_knob()?"native_zoom_wheel":"zoom_mode"):detail?"detail_quality":takeoff?"close_when_takeoff":adsb?"adsb_in":mcdu2?"fms_mcdu2_sampling":cursor?"cursor":bar?"stus_bar":"stand_name";
+            std::ostringstream out;
+            if(change_zoom&&native_range_knob()) {
+                out<<setting<<'='<<(config.native_zoom_wheel?1:0)<<'\n';
+            } else if(change_zoom) {
                 out<<"zoom_input="<<(config.zoom_buttons?"buttons":"wheel")<<'\n';
                 out<<"zoom_mode="<<zoom_settings[static_cast<int>(config.zoom_mode)]<<'\n';
             } else {
                 out<<setting<<'='<<(language?(config.language==MenuLanguage::chinese?"chinese":"english"):detail?detail_quality_settings[config.detail_quality]:takeoff?(config.close_when_takeoff?"1":"0"):adsb?(config.adsb_in?"1":"0"):mcdu2?(config.with_light?"2":config.fms?"1":"0"):cursor?cursor_settings[config.cursor_style]:bar?(config.status_bar?"1":"0"):(config.simple_stand_names?"simple":"complex"))<<"\n";
             }
-            if(!out)log("Could not save "+setting+" setting");
+            if(!save_config_setting(setting,out.str()))log("Could not save "+setting+" setting");
             break;
         }
     }
 }
 int command(XPLMCommandRef,XPLMCommandPhase phase,void* data) {
     OANS_TRACE_SCOPE();if(phase==xplm_CommandBegin)menu_action(nullptr,data);return 1;}
+void destroy_settings_menu() {
+    for(auto i=submenus.rbegin();i!=submenus.rend();++i)if(*i)XPLMDestroyMenu(*i);
+    submenus.clear();menu_bindings={};menu_label_bindings.clear();
+    if(menu)XPLMDestroyMenu(menu);
+    menu=nullptr;
+}
+void build_settings_menu();
 void create_ui() {
     OANS_TRACE_SCOPE();
     int left,top,right,bottom;XPLMGetScreenBoundsGlobal(&left,&top,&right,&bottom);
@@ -3912,7 +4200,6 @@ void create_ui() {
     btv_window=XPLMCreateWindowEx(&w);
     if(btv_window){XPLMSetWindowTitle(btv_window,"ToLiss OANS - BTV");XPLMSetWindowResizingLimits(btv_window,440,232,440,232);}
     menu_item=XPLMAppendMenuItem(XPLMFindPluginsMenu(),"ToLiss OANS",nullptr,0);
-    menu=XPLMCreateMenu("ToLiss OANS",XPLMFindPluginsMenu(),menu_item,menu_action,nullptr);
     const char* labels[]={"Popup OANS","Toggle captain ND map","Toggle FO ND map","Toggle ND calibration pattern","Write interface / click report","Reload config and aircraft profile","","Return to nearest airport",
         "Captain ND MAP DATA","FO ND MAP DATA","Captain ND ARPT SEL","FO ND ARPT SEL","Captain OANS zoom in","Captain OANS zoom out","FO OANS zoom in","FO OANS zoom out","Captain center on aircraft","FO center on aircraft"};
     const char* paths[]={"toliss_oans/window","toliss_oans/capt_nd","toliss_oans/fo_nd","toliss_oans/test_pattern","toliss_oans/diagnostics","toliss_oans/reload","","toliss_oans/nearest",
@@ -3946,8 +4233,17 @@ void create_ui() {
             taxi_brake_commands.push_back({ref,&taxi_refs});
         }
     }
+    build_settings_menu();
+}
+void build_settings_menu() {
+    native_zoom_menu=native_range_knob();
+    menu=XPLMCreateMenu("ToLiss OANS",XPLMFindPluginsMenu(),menu_item,menu_action,nullptr);
     std::map<std::string,XPLMMenuID> parents{{"root",menu}};
     for(const auto& entry:menu_layout) {
+        if(native_zoom_menu&&std::strcmp(entry.parent,"zoom_mode")==0&&entry.action!=42&&entry.action!=44) {
+            menu_label_bindings.push_back({}); // Preserve layout indices for language changes.
+            continue;
+        }
         const auto parent=parents.at(entry.parent);
         if(entry.action<0) {
             XPLMAppendMenuSeparator(parent);
@@ -3955,7 +4251,7 @@ void create_ui() {
             continue;
         }
         const auto token=reinterpret_cast<void*>(static_cast<std::intptr_t>(entry.action));
-        const auto label=localized_menu_label(entry.id,entry.label,chinese_menu());
+        const auto label=settings_label(entry.id,entry.label,chinese_menu());
         const int index=XPLMAppendMenuItem(parent,label,token,0);
         menu_label_bindings.push_back({parent,index});
         if(entry.action==0) {
@@ -3991,6 +4287,11 @@ float tick(float elapsed,float,int,void*) {
         if(!aircraft_ok&&heartbeat>=model_check_at) {
             model_check_at=fms_without_display?std::numeric_limits<double>::infinity():heartbeat+5;
             inspect_model();
+        }
+        // Rebuild outside menu callbacks when the aircraft changes.
+        if(menu&&native_zoom_menu!=native_range_knob()) {
+            destroy_settings_menu();
+            build_settings_menu();
         }
         collect_airport_index();
         if(aircraft_ok&&ff767_nd()&&!ff767_draw_registered) {
@@ -4066,14 +4367,24 @@ float tick(float elapsed,float,int,void*) {
                 pending_advisory.reset();
             }
             if(query_advisory_airport) {
+#ifdef FALCON_G3000
+                advisory_choose_at=heartbeat+2;
+#else
                 advisory_choose_at=heartbeat+airport_query_interval;
+#endif
                 const auto& nearby=nearest_advisory_airport;
                 if(!nearby) {advisory_airport.reset();advisory_requested.clear();advisory_request.reset();}
                 else if(nearby->icao!=advisory_requested||(!advisory_airport&&!advisory_request)) {
+#ifdef FALCON_G3000
+                    facade_result.reset();facade_job=*nearby;building_cv.notify_one();
+#endif
                     advisory_requested=nearby->icao;advisory_request=*nearby;advisory_airport.reset();db_cv.notify_one();
                 }
             }
         }
+#ifdef FALCON_G3000
+        if(taxi3d::device)taxi3d::update();
+#endif
         RunwayAheadInput advisory_input;
         if(advisory_airport)advisory_input.position=local(value("lat"),value("lon"),advisory_airport->lat,advisory_airport->lon);
         advisory_input.speed=value("speed");advisory_input.heading=value("psi");
@@ -4195,6 +4506,10 @@ float tick(float elapsed,float,int,void*) {
     return -1;
 }
 void cleanup() {
+    efis::uninstall();
+#ifdef FALCON_G3000
+    taxi3d::stop();
+#endif
     landing_airport_pending=false;landing_airport_locked=false;oans_ecam_phase=0;
     mk_was_airborne=false;
     OANS_TRACE_SCOPE();
@@ -4218,7 +4533,7 @@ void cleanup() {
     if(mouse_window)XPLMDestroyWindow(mouse_window);
     mouse_window=nullptr;
     if(route_window)XPLMDestroyWindow(route_window);
-    route_window=nullptr;route_window_title.clear();route_focused=false;clear_route_plan();
+    route_window=nullptr;route_window_title.clear();route_focused=speed_focused=false;clear_route_plan();
     if(btv_window)XPLMDestroyWindow(btv_window);
     btv_window=nullptr;btv_form={};
     btv_airport_request.reset();pending_btv_airport.reset();
@@ -4229,10 +4544,8 @@ void cleanup() {
     test_window=nullptr;
     if(window)XPLMDestroyWindow(window);
     window=nullptr;
-    for(auto i=submenus.rbegin();i!=submenus.rend();++i)if(*i)XPLMDestroyMenu(*i);
-    submenus.clear();menu_bindings={};menu_label_bindings.clear();current_surface.clear();
-    if(menu)XPLMDestroyMenu(menu);
-    menu=nullptr;
+    destroy_settings_menu();
+    current_surface.clear();
     if(menu_item>=0)XPLMRemoveMenuItem(XPLMFindPluginsMenu(),menu_item);
     menu_item=-1;
 }
@@ -4287,6 +4600,7 @@ PLUGIN_API int XPluginStart(char* name,char* signature,char* description) {
         nd_on[0]=nd_on[1]=false;
         aircraft_probe_complete=false;aircraft_report_pending=false;
         read_config();bind_refs(false);status="WAITING FOR AIRCRAFT IDENTIFICATION";create_ui();
+        efis::install();
         start_worker();XPLMRegisterFlightLoopCallback(tick,-1,nullptr);loop_registered=true;
         OANS_TRACE("Register gauges draw callback begin");
         display_log("ND_REGISTER aircraft provider detection deferred to flight loop");
@@ -4301,8 +4615,16 @@ PLUGIN_API int XPluginStart(char* name,char* signature,char* description) {
     } catch(const std::exception& e) {log(e.what());cleanup();detail::shutdown();return 0;}
 }
 PLUGIN_API void XPluginStop() {{OANS_TRACE_SCOPE();cleanup();OANS_TRACE("Plugin shutdown complete");}detail::shutdown();}
-PLUGIN_API int XPluginEnable() {OANS_TRACE_SCOPE();enabled=true;return 1;}
-PLUGIN_API void XPluginDisable() {OANS_TRACE_SCOPE();enabled=false;release_auto_taxi();disengage_btv();traffic_targets.clear();runway_advisory.reset();stop_advisory_test();if(test_window)close_test_window();if(route_window)close_route_plan();close_btv_window();btv_form={};route_pending_icao.clear();route_pending_query.clear();fms_port.clear(true);release_input();status="PLUGIN DISABLED";}
+PLUGIN_API int XPluginEnable() {OANS_TRACE_SCOPE();enabled=true;
+#ifdef FALCON_G3000
+    taxi3d::start();
+#endif
+    return 1;}
+PLUGIN_API void XPluginDisable() {
+#ifdef FALCON_G3000
+    taxi3d::stop();
+#endif
+    OANS_TRACE_SCOPE();enabled=false;release_auto_taxi();disengage_btv();traffic_targets.clear();runway_advisory.reset();stop_advisory_test();if(test_window)close_test_window();if(route_window)close_route_plan();close_btv_window();btv_form={};route_pending_icao.clear();route_pending_query.clear();fms_port.clear(true);release_input();status="PLUGIN DISABLED";}
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID from,int message,void* param) {
     OANS_TRACE_SCOPE();OANS_TRACE("SDK message from="+std::to_string(from)+" message="+std::to_string(message)+" param="+std::to_string(reinterpret_cast<std::intptr_t>(param)));
     (void)from;

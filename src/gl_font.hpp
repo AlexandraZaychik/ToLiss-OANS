@@ -61,6 +61,22 @@ public:
     }
     int texture() const {return id_;}
     double width(const std::string& s,double cap=18) const {if(sizes_.empty())return 0;const auto& z=pick(cap);return s.size()*z.advance*cap/z.cap;}
+    // Emit atlas quads in cap-height units for perspective-projected signs.
+    template<class Emit>
+    void projected_text(const std::string& text,Emit emit) const {
+        const auto& z=pick(48);
+        double x=-.5*text.size()*z.advance;
+        for(unsigned char ch:text){
+            const int i=(ch>=32&&ch<=126)?ch-32:31;
+            const int u=z.x+(i%z.cols)*z.w,v=z.y+(i/z.cols)*z.h;
+            auto corner=[&](int dx,int dy){
+                glTexCoord2d(double(u+dx)/width_,double(v+dy)/height_);
+                emit((x-z.left+dx)/z.cap,(z.base-dy)/double(z.cap)-.5);
+            };
+            corner(0,0);corner(z.w,0);corner(z.w,z.h);corner(0,z.h);
+            x+=z.advance;
+        }
+    }
     bool draw(double x,double y,const std::string& s,const float* rgb,double max_width,double cap=18,bool ellipsis=true) {
         if(!id_)return false;
         const auto& z=pick(cap);double k=cap/z.cap,advance=z.advance*k;

@@ -49,6 +49,7 @@ inline std::string stand_name(const std::string& name,bool simple=true) {
     return digit!=std::string::npos?last.substr(digit):last;
 }
 struct Edge { int a = 0, b = 0; bool runway = false; bool oneway = false; std::string name; };
+struct GroundSign { Vec2 pos; double heading; int size; std::string legend; };
 struct PaintedLine { int style = 0; std::vector<Vec2> points; };
 struct Airport {
     // icao is the explicit 1302 code, or header_id as a local lookup fallback.
@@ -63,7 +64,9 @@ struct Airport {
     std::map<int,Vec2> nodes;
     std::vector<Edge> edges;
     std::vector<PaintedLine> markings;
+    std::vector<GroundSign> signs;
 };
+bool on_airport_pavement(const Airport& airport,Vec2 point);
 struct RunwaySize { double length = 0, width = 0; };
 // Match the physical runway rectangle containing ownship. Heading distinguishes
 // intersecting runways; either landing direction is accepted.

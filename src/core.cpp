@@ -20,6 +20,22 @@ Vec2 local(double lat,double lon,double lat0,double lon0) {
 double Runway::length() const { return oans::length(end-start); }
 Vec2 Runway::axis() const { const double n=length(); return n>0?(end-start)*(1/n):Vec2{}; }
 Vec2 Runway::station(Vec2 p) const { auto u=axis(), d=p-start; return {dot(d,u),dot(d,{u.y,-u.x})}; }
+bool on_airport_pavement(const Airport& airport,Vec2 p) {
+    if(airport.pavements.empty()||runway_at(airport,p,0))return true;
+    for(const auto& pavement:airport.pavements) {
+        bool inside=false;
+        for(const auto& ring:pavement.rings) {
+            if(ring.size()<3)continue;
+            for(size_t i=0,j=ring.size()-1;i<ring.size();j=i++) {
+                const auto a=ring[j],b=ring[i];
+                if((a.y>p.y)!=(b.y>p.y)&&p.x<a.x+(b.x-a.x)*(p.y-a.y)/(b.y-a.y))inside=!inside;
+            }
+        }
+        if(inside)return true;
+    }
+    return false;
+}
+
 const Runway* runway_at(const Airport& a,Vec2 p,double heading) {
     if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(heading))return nullptr;
     const double h=heading*pi/180;const Vec2 forward{std::sin(h),std::cos(h)};
@@ -268,6 +284,8 @@ Airport read_airport(std::istream& in) {
                 }
                 ring=nullptr;prev_bezier=false;
             }
+        } else if(code==20&&t.size()>=7){
+            a.signs.push_back({point(t,1),num(t,3),int(num(t,5)),tail(t,6)});
         } else if(code==1300&&t.size()>=7)a.stands.push_back({point(t,1),num(t,3),tail(t,6)});
         else if(code==1301&&t.size()>=2&&!a.stands.empty())
             a.stands.back().category=t[1].size()==1?static_cast<char>(std::toupper(static_cast<unsigned char>(t[1][0]))):0;

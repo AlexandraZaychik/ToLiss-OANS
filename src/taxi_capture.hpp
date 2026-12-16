@@ -10,22 +10,6 @@ struct TaxiCapture {
     double metres=0;
 };
 
-inline bool taxi_capture_on_pavement(const Airport& airport,Vec2 p) {
-    if(airport.pavements.empty()||runway_at(airport,p,0))return true;
-    for(const auto& pavement:airport.pavements) {
-        bool inside=false;
-        for(const auto& ring:pavement.rings) {
-            if(ring.size()<3)continue;
-            for(size_t i=0,j=ring.size()-1;i<ring.size();j=i++) {
-                const auto a=ring[j],b=ring[i];
-                if((a.y>p.y)!=(b.y>p.y)&&p.x<a.x+(b.x-a.x)*(p.y-a.y)/(b.y-a.y))inside=!inside;
-            }
-        }
-        if(inside)return true;
-    }
-    return false;
-}
-
 // Resume a listed route at its nearest point. At a junction, prefer a nearby
 // leg that follows ownship's heading so crossing segments do not send it back.
 inline std::vector<Vec2> taxi_route_suffix(const std::vector<Vec2>& route,Vec2 position,double heading) {
@@ -104,7 +88,7 @@ inline std::optional<TaxiCapture> plan_taxi_capture(const Airport& airport,const
                         if(at.x<0||at.x>capture_runway->length()||std::abs(at.y)>capture_runway->width*.5) {
                             feasible=false;break;
                         }
-                    } else if(!taxi_capture_on_pavement(airport,p)){feasible=false;break;}
+                    } else if(!on_airport_pavement(airport,p)){feasible=false;break;}
                     capture.metres+=length(p-capture.track.back());capture.track.push_back(p);
                 }
                 if(!feasible)continue;

@@ -1,4 +1,5 @@
 param(
+    [switch]$ZoomOnly,
     [string]$SdkRoot = 'E:\cxx_project\_lib\SDK',
     [string]$CompilerDirectory = 'D:\Qt\Qt6\Tools\mingw1310_64\bin',
     [ValidateSet('Release','Debug')][string]$BuildFlavor = 'Release',
@@ -120,8 +121,11 @@ try {
         & (Join-Path $testRoot 'plugin_host.exe') (Join-Path $testRoot 'XPLM_64.dll') (Join-Path $package '64\win.xpl') (Join-Path $testRoot 'sim') (Join-Path $AircraftPath 'a320.acf') @extra
         if($LASTEXITCODE -ne 0){throw "Native lifecycle failed: $Mode"}
     }
+    if($ZoomOnly) { Invoke-IsolatedHost 'zoom'; Invoke-IsolatedHost 'zoom-zibo'; return }
     Invoke-IsolatedHost 'auto-taxi'
     Invoke-IsolatedHost 'auto-taxi-toliss'
+    Invoke-IsolatedHost 'auto-taxi-zibo'
+    Invoke-IsolatedHost 'auto-taxi-magknight'
     Invoke-IsolatedHost 'btv'
     Invoke-IsolatedHost 'zoom'
     Invoke-IsolatedHost 'zoom-zibo'
