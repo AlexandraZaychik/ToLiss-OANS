@@ -9,11 +9,16 @@ from language import preferred, remember, tr, describe, InstallerError
 
 def change(folder, restore):
     try:
-        listing = subprocess.check_output(['tasklist.exe', '/FI', 'IMAGENAME eq X-Plane.exe', '/NH'],
-                                      creationflags=subprocess.CREATE_NO_WINDOW)
+        if sys.platform == 'darwin':
+            listing = subprocess.check_output(['/bin/ps', '-ax', '-o', 'comm='])
+            running = any(line.rsplit(b'/', 1)[-1].lower() == b'x-plane' for line in listing.splitlines())
+        else:
+            listing = subprocess.check_output(['tasklist.exe', '/FI', 'IMAGENAME eq X-Plane.exe', '/NH'],
+                                              creationflags=subprocess.CREATE_NO_WINDOW)
+            running = b'x-plane.exe' in listing.lower()
     except (OSError, subprocess.SubprocessError) as exc:
         raise InstallerError('process') from exc
-    if b'x-plane.exe' in listing.lower():
+    if running:
         raise InstallerError('running')
     folder = folder.resolve()
     if not any(folder.glob('*.acf')):

@@ -1,8 +1,8 @@
 # OANS ZOOM 安装器
 
-Windows 用户只需复制 ZoomInstaller.exe，无需安装 Python。
+Windows 使用 ZoomInstaller.exe，macOS 使用 ZoomInstaller.app，无需安装 Python。
 
-1. 关闭 X-Plane，双击 ZoomInstaller.exe，也可以把机模文件夹拖到 EXE 上。
+1. 关闭 X-Plane，双击安装器。Windows 也可以把机模文件夹拖到 EXE 上。
 2. 选择直接包含 .acf 的机模目录。
 3. 点击「安装 ZOOM」或「恢复原版」，等完成提示后再启动 X-Plane。
 
@@ -10,15 +10,15 @@ Windows 用户只需复制 ZoomInstaller.exe，无需安装 Python。
 
 支持已适配版本的 ToLiss A320、A321、A330-900、A340-600、LR A330-300 和 Calibra A330-200。需要已安装支持 ZOOM 的 OANS 插件。
 
-开发环境使用带 tkinter 和 PyInstaller 的 Python，运行 build.ps1 生成独立程序。
+开发环境使用带 tkinter 和 PyInstaller 的 Python，Windows 运行 build.ps1，macOS 运行 build-macos.sh 生成独立程序。
 
-首次运行跟随 Windows 界面语言。点击右上角的 English 或简体中文即可切换，程序会记住选择。
+首次运行时 Windows 跟随系统界面语言，macOS 默认英文。点击右上角的 English 或简体中文即可切换，程序会记住选择。
 
 ## English
 
-Run ZoomInstaller.exe on Windows. No Python installation is required. Use the button at the top right to switch between English and Simplified Chinese. The app remembers your choice.
+Run ZoomInstaller.exe on Windows or ZoomInstaller.app on macOS. No Python installation is required. Use the button at the top right to switch between English and Simplified Chinese. The app remembers your choice.
 
-1. Close X-Plane and open ZoomInstaller.exe. You can also drop the aircraft folder onto the EXE.
+1. Close X-Plane and open ZoomInstaller. On Windows, you can also drop the aircraft folder onto the EXE.
 2. Select the folder containing the aircraft .acf file.
 3. Choose Install ZOOM or Restore original. Wait for confirmation, then restart X-Plane.
 
@@ -26,4 +26,4 @@ Each original OBJ is backed up beside it with the suffix .oans_backup. Keep thes
 
 Supported versions include ToLiss A320, A321, A330-900 and A340-600, LR A330-300 and Calibra A330-200. A ZOOM-compatible OANS plugin must already be installed.
 
-To build the executable, run build.ps1 with Python, tkinter and PyInstaller available.
+To build the executable, run build.ps1 on Windows or build-macos.sh on macOS with Python, tkinter and PyInstaller available.
