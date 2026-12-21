@@ -50,6 +50,13 @@ const Runway* runway_at(const Airport& a,Vec2 p,double heading) {
     }
     return runway;
 }
+const Stand* stand_at(const Airport& a,Vec2 p) {
+    const Stand* stand=nullptr;double best=20;
+    for(const auto& s:a.stands)if(!s.name.empty()) {
+        const double d=length(p-s.pos);if(d<=best) {best=d;stand=&s;}
+    }
+    return stand;
+}
 namespace {
 enum {surface_none,surface_runway,surface_stand,surface_taxi};
 struct SurfaceMatch {int kind=surface_none;std::string name;};
@@ -63,12 +70,8 @@ SurfaceMatch match_surface(const Airport& a,Vec2 p,double heading,bool simple_st
     const double h=heading*pi/180;const Vec2 forward{std::sin(h),std::cos(h)};
     const auto* runway=runway_at(a,p,heading);
     if(runway)return {surface_runway,dot(runway->axis(),forward)>=0?runway->name:runway->reciprocal};
-    const Stand* stand=nullptr;double best=20;
-    for(const auto& s:a.stands)if(!s.name.empty()) {
-        const double d=length(p-s.pos);if(d<=best) {best=d;stand=&s;}
-    }
-    if(stand)return {surface_stand,stand_name(stand->name,simple_stands)};
-    const Edge* taxi=nullptr;best=INFINITY;
+    if(const auto* stand=stand_at(a,p))return {surface_stand,stand_name(stand->name,simple_stands)};
+    const Edge* taxi=nullptr;double best=INFINITY;
     for(const auto& e:a.edges) {
         if(e.runway)continue; // Anonymous taxiways still own their position.
         const auto start=a.nodes.find(e.a),end=a.nodes.find(e.b);
@@ -290,7 +293,12 @@ Airport read_airport(std::istream& in) {
         else if(code==1301&&t.size()>=2&&!a.stands.empty())
             a.stands.back().category=t[1].size()==1?static_cast<char>(std::toupper(static_cast<unsigned char>(t[1][0]))):0;
         else if(code==1201&&t.size()>=5)a.nodes[static_cast<int>(num(t,4))]=point(t,1);
-        else if(code==1202&&t.size()>=5)a.edges.push_back({static_cast<int>(num(t,1)),static_cast<int>(num(t,2)),t[4]=="runway",t[3]=="oneway",tail(t,5)});
+        else if(code==1202&&t.size()>=5) {
+            const auto& type=t[4];
+            char limit=0;
+            if(type.size()==9&&type.compare(0,8,"taxiway_")==0&&type[8]>='A'&&type[8]<='F')limit=type[8];
+            a.edges.push_back({static_cast<int>(num(t,1)),static_cast<int>(num(t,2)),type=="runway",t[3]=="oneway",tail(t,5),limit});
+        }
         else if(code!=1302&&code!=110&&!(code>=111&&code<=114)) { poly=nullptr;ring=nullptr;prev_bezier=false; }
     }
     // Markings are a separate apt.dat layer. ATC routing edges describe a

@@ -838,6 +838,13 @@ int main(int argc,char** argv){
     "mapped toe brake disengages auto taxi");
    set("sim/joystick/joy_mapped_axis_value",6,0);advance(.025f);
    verify(own(false),"releasing the toe brake does not restart auto taxi");
+   set("sim/flightmodel/position/groundspeed",0,16);
+   toggle();verify(own(false),"above 30 kt manual engagement leaves controls alone");
+   set("sim/flightmodel/position/groundspeed",0,3);
+   toggle();verify(own(true)&&get(brake,0)==0,"rolling engagement skips the stationary brake hold");
+   cmd("sim/flight_controls/brakes_regular");
+   verify(own(false),"pilot braking cancels a rolling engagement");
+   set("sim/flightmodel/position/groundspeed",0,0);
    toggle();advance(.025f);cmd("sim/flight_controls/brakes_regular");
    verify(own(false)&&get(thrust,0)==0,"brake key disengages before the pilot command executes");
    function<void*(*)(const char*)>(mock,"XPLMFindCommand")("sim/flight_controls/rudder_lft");

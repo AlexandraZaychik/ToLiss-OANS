@@ -1,4 +1,5 @@
 #include "fms_light_tests.hpp"
+#include "aircraft/toliss/nd_runway.hpp"
 #include "aircraft/toliss/mcdu.hpp"
 #include "mcdu_contract_tests.hpp"
 
@@ -8,6 +9,13 @@ using Contract=oans_test::McduContractTests<oans::toliss::McduScreen,
 namespace toliss_tests {
 int run() {
     try {
+        using oans::toliss::ndRunway;
+        scenario("toliss/nd-ocr-fallback");
+        verify(ndRunway("ILSO2L-X","ILS02L-X")=="02L","normalize zero only in runway digits");
+        verify(ndRunway("","RNP 36R\n")=="36R","one lit ND");
+        verify(ndRunway("LOC09","LOC09R").empty(),"conflicting runways");
+        verify(ndRunway("ILS00","").empty()&&ndRunway("ILS37","").empty(),"invalid runway");
+        verify(ndRunway("ILS02L","garbage").empty(),"ambiguous second side");
         Contract suite;suite.family="toliss";suite.run();
         std::cout<<"PASS "<<suite.checks<<" ToLiss FMS checks\n";return 0;
     }catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

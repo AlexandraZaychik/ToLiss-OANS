@@ -27,7 +27,7 @@ just for fun not an accurate simu of real 320 oans
 for mac user, need to run\
 [xattr -d com.apple.quarantine "xxx/64/mac.xpl]
 
-for ToLissA320, support real range knob with ZOOM\
+for ToLiss Calibra, support real range knob with ZOOM\
 need extra install ZOOM by ZoomInstaller
 
 ------------

@@ -50,6 +50,7 @@ def main():
             end
         elseif code == "1301" then''')
     ])
+    assert 'Gerade Einfahrlinien' in lines[1683] and 'G.has_pave' in lines[1717]
     take(704, 2321, 'geometry, triangulation, markings, stands, building geometry', [
         ('''function build_geo(apt)''',
          '''-- OBJ8 local -Z points along the DSF heading. Distances are from the OBJ origin
@@ -57,13 +58,11 @@ def main():
 local RAMP_STRIPE_START, RAMP_STRIPE_END = -4.0, 38.1
 
 local function add_ramp_stripes(G, placements)
-    local axes = {}
     local tolerance = 0.65
     for _, placement in ipairs(placements) do
         local x, y = G.W(placement[1], placement[2])
         local heading = placement[3] * D2R
         local dx, dy = math.sin(heading), math.cos(heading)
-        axes[#axes + 1] = {x, y, dx, dy}
         local ax, ay = x + dx * RAMP_STRIPE_START, y + dy * RAMP_STRIPE_START
         local bx, by = x + dx * RAMP_STRIPE_END, y + dy * RAMP_STRIPE_END
         local xmin, xmax = math.min(ax, bx) - tolerance, math.max(ax, bx) + tolerance
@@ -110,46 +109,18 @@ local function add_ramp_stripes(G, placements)
         add_gap(start, RAMP_STRIPE_END)
         geo_tick(#G.tl)
     end
-    return axes
 end
 
 function build_geo(apt, ramp_stripes)'''),
         ('''    ---------------------------------------------------------------------------
     -- Parkpositionen:''',
-         '''    local stripe_axes = add_ramp_stripes(G, ramp_stripes or {})
+         '''    add_ramp_stripes(G, ramp_stripes or {})
 
     ---------------------------------------------------------------------------
     -- Parkpositionen:'''),
-        ('''            local has = false
-            for _, c in ipairs(painted) do
-                if st.x > c.minx - 15 and st.x < c.maxx + 15 and st.y > c.miny - 15 and st.y < c.maxy + 15 then
-                    for k = 1, #c.xs do
-                        if (c.xs[k] - st.x) ^ 2 + (c.ys[k] - st.y) ^ 2 < 225 then has = true; break end
-                    end
-                end
-                if has then break end
-            end''',
-         '''            local has = false
-            for _, stripe in ipairs(stripe_axes) do
-                local dx, dy = stripe[3], stripe[4]
-                local x, y = st.x - stripe[1], st.y - stripe[2]
-                local along = x * dx + y * dy
-                if math.abs(x * dy - y * dx) < 3 and math.abs(st.fx * dx + st.fy * dy) > 0.98 and
-                   along >= RAMP_STRIPE_START - 8 and along <= RAMP_STRIPE_END + 8 then
-                    has = true
-                    break
-                end
-            end
-            for _, c in ipairs(painted) do
-                if has then break end
-                if st.x > c.minx - 15 and st.x < c.maxx + 15 and st.y > c.miny - 15 and st.y < c.maxy + 15 then
-                    for k = 1, #c.xs do
-                        if (c.xs[k] - st.x) ^ 2 + (c.ys[k] - st.y) ^ 2 < 225 then has = true; break end
-                    end
-                end
-            end'''),
-        ('''geo_tick(#painted + 20)''',
-         '''geo_tick(#painted + #stripe_axes + 20)'''),
+        ('gerade Einfahrlinien, Namen', 'Namen'),
+        # Only DSF stripe objects supplement painted lead-ins. A stand alone is no evidence of paint.
+        (''.join(lines[1683:1717]).replace('\r\n', '\n'), ''),
         ('local function decimate(xs, ys, mind)',
          '''local function ring_vertex_key(x, y)
     return math.floor(x * 50 + 0.5) * 1000003 + math.floor(y * 50 + 0.5)

@@ -20,14 +20,13 @@ oans 支持:\
 ~ 接近跑道提示\
 ~ 显示当前位置（可选）\
 ~ 自动滑行（附加功能）\
-仅当量程设为 10 NM 时才能使用 OANS。
 
 本项目仅供娱乐，未精确模拟真实 A320 的 OANS。
 
 macOS 用户还需将下方的 "xxx" 替换为实际插件目录，并在终端运行以下命令。\
 [xattr -d com.apple.quarantine "xxx/64/mac.xpl]
 
-对于 ToLiss320，支持真实的ZOOM旋钮\
+对于 ToLiss Calibra，支持真实的ZOOM旋钮\
 但需额外通过 ZoomInstaller 安装ZOOM旋钮
 
 ------------

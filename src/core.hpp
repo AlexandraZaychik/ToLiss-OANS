@@ -48,7 +48,7 @@ inline std::string stand_name(const std::string& name,bool simple=true) {
     const auto digit=last.find_first_of("0123456789");
     return digit!=std::string::npos?last.substr(digit):last;
 }
-struct Edge { int a = 0, b = 0; bool runway = false; bool oneway = false; std::string name; };
+struct Edge { int a = 0, b = 0; bool runway = false; bool oneway = false; std::string name; char max_class = 0; };
 struct GroundSign { Vec2 pos; double heading; int size; std::string legend; };
 struct PaintedLine { int style = 0; std::vector<Vec2> points; };
 struct Airport {
@@ -71,6 +71,7 @@ struct RunwaySize { double length = 0, width = 0; };
 // Match the physical runway rectangle containing ownship. Heading distinguishes
 // intersecting runways; either landing direction is accepted.
 const Runway* runway_at(const Airport& airport,Vec2 position,double heading);
+const Stand* stand_at(const Airport& airport,Vec2 position);
 // Actual runway rectangle, then stand within 20 m, then heading-aware taxi route
 // within 15 m (including anonymous routes). Empty for anonymous/unknown or
 // names longer than five UTF-8 characters; never fall through to another name.

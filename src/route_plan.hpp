@@ -97,8 +97,11 @@ inline bool suspected_rapid_exit(const std::vector<Runway>& runways,Vec2 a,Vec2 
 // writable taxiway name for a gap. Stages meet only at a shared apt.dat node.
 inline constexpr double route_ppos_max_join_metres=150;
 inline constexpr double route_taxi_join_metres=18;
+inline constexpr double route_forward_alignment=.15;
 inline RoutePlan make_route_plan(const Airport& airport,const std::string& input,
-    std::optional<Vec2> position=std::nullopt,bool expand_gaps=false,bool resume_named_start=false) {
+    std::optional<Vec2> position=std::nullopt,bool expand_gaps=false,bool resume_named_start=false,
+    std::optional<double> heading_deg=std::nullopt,std::optional<double> ground_speed_mps=std::nullopt,
+    char minimum_class=0) {
     RoutePlan result;const auto parsed=parse_route_input(input);auto tokens=route_tokens(parsed.path);
     auto fail=[&](RouteMessage why){result.error=std::move(why.english);result.error_chinese=std::move(why.chinese);return result;};
     if(!parsed.error.empty())return fail({parsed.error,parsed.error_chinese});
@@ -112,7 +115,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     if(expand_gaps&&(!has_gap||tokens.front()==gap||tokens.back()==gap))
         return fail({"Put ... between route items, for example PPOS ... RW20L.","请在路线项目之间输入 ...，例如 PPOS ... RW20L。"});
     const auto first_item=tokens.front(),last_item=tokens.back();
-    const bool from_ppos=tokens.front()=="PPOS";
+    const bool ppos_requested=tokens.front()=="PPOS";
     if(std::find(tokens.begin()+1,tokens.end(),"PPOS")!=tokens.end())
         return fail({"PPOS can only be the first route item.","PPOS 只能用作路线起点。"});
     struct Endpoint {const Stand* stand=nullptr;const Runway* runway=nullptr;};
@@ -137,9 +140,17 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         return {};
     };
     Endpoint start,end;
-    if(!from_ppos) {
+    // Keep PPOS in the expanded text so a later replay after pushback
+    // resolves the live position again, even with duplicate stand names.
+    if(ppos_requested) {
+        if(!position||!std::isfinite(position->x)||!std::isfinite(position->y))
+            return fail({"Current aircraft position is not available yet.","当前位置尚未可用，请稍后重试。"});
+        if(ground_speed_mps&&*ground_speed_mps>=0&&*ground_speed_mps<.15)
+            start.stand=stand_at(airport,*position);
+    } else {
         auto error=endpoint(tokens.front(),start);if(!error.english.empty())return fail(std::move(error));
     }
+    const bool from_ppos=ppos_requested&&!start.stand;
     if(tokens.size()>1){auto error=endpoint(tokens.back(),end);if(!error.english.empty())return fail(std::move(error));}
     if(start.stand)result.start_stand=start.stand->name;
     if(end.stand)result.end_stand=end.stand->name;
@@ -149,8 +160,6 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     result.airport_icao=route_key(airport.icao);
     if(start.runway)result.start_runway=route_key(start.runway->name);
     result.first_taxiway=tokens.front();
-    if(from_ppos&&(!position||!std::isfinite(position->x)||!std::isfinite(position->y)))
-        return fail({"Current aircraft position is not available yet.","当前位置尚未可用，请稍后重试。"});
     // Endpoints join the nearest point on the specified taxiway, including the
     // interior of an edge. Split that edge locally so routing still obeys its
     // connectivity and direction; never move the airport's actual nodes.
@@ -158,6 +167,7 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
     names.reserve(airport.edges.size());
     for(const auto& edge:airport.edges) {
         auto name=route_key(edge.name);
+        if(edge.max_class<minimum_class)name.clear();
         if(expand_gaps&&(name.empty()||name==gap||name=="PPOS"||name.find_first_of("[]")!=std::string::npos||
             !std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=33&&c<127;})||
             route_tokens(name)!=std::vector<std::string>{name}))name.clear();
@@ -240,6 +250,13 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         resume?attachment(*position,tokens.front(),route_taxi_join_metres):
         start.stand?attachment(start.stand->pos,tokens.front(),unrestricted,true):std::nullopt;
     const bool from_position=(from_ppos||resume)&&start_attachment.has_value();
+    std::optional<Vec2> forward;
+    if(from_position&&heading_deg) {
+        if(!std::isfinite(*heading_deg))
+            return fail({"Aircraft heading unavailable.","当前机头方向不可用。"});
+        const auto angle=*heading_deg*pi/180;
+        forward=Vec2{std::sin(angle),std::cos(angle)};
+    }
     if(from_position)result.position_join_metres=length(*position-nodes.at(*start_attachment));
     const auto end_attachment=end.stand?attachment(end.stand->pos,tokens.back(),unrestricted,true):std::nullopt;
     struct Arc {int to;double metres;size_t edge;};
@@ -265,6 +282,10 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         }
         if(graph.empty()) {
             if(tokens[stage]==gap)return fail({"No named taxiways found for planning.","找不到可用于规划的有名称滑行道。"});
+            if(minimum_class&&std::any_of(airport.edges.begin(),airport.edges.end(),[&](const Edge& e){
+                return !e.runway&&e.max_class<minimum_class&&route_key(e.name)==tokens[stage];
+            }))return fail({"Taxiway "+tokens[stage]+" requires class "+minimum_class+" or higher for this aircraft.",
+                "滑行道 "+tokens[stage]+" 不符合本机要求，需 "+minimum_class+" 级或以上。"});
             return fail({"Unknown taxiway: "+tokens[stage],"找不到滑行道："+tokens[stage]});
         }
     }
@@ -353,6 +374,10 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
             }
         }
         for(auto arc:graphs[stage].at(node)) {
+            // Stage changes at PPOS consume no distance. Check the first
+            // actual leg even after skipping a gap or named stage.
+            if(incoming_edge==no_edge&&forward&&
+               dot(*forward,nodes.at(arc.to)-nodes.at(node))<route_forward_alignment*arc.metres)continue;
             if(incoming_edge!=no_edge&&arc.to==incoming_node)continue;
             const bool changing=incoming_edge!=no_edge&&names[incoming_edge]!=names[arc.edge];
             double turn_cost=0;
@@ -384,6 +409,8 @@ inline RoutePlan make_route_plan(const Airport& airport,const std::string& input
         if((can_leave||(from_position&&stage==0&&node==*start_attachment))&&stage+1<int(tokens.size())&&graphs[stage+1].count(node))
             relax(state,{stage+1,node,false,incoming_node,incoming_edge,previous_turn_from},cost);
     }
+    if(!goal&&forward)return fail({"No forward route. Check heading, one-way links and turns.",
+        "找不到可向前滑行的路线，请检查机头方向、单向限制和转弯连接。"});
     if(!goal)return fail({"No continuous route in this order. Check one-way links and smooth taxiway connections.",
         "按此顺序找不到连续路线，请检查单向限制及滑行道是否平滑衔接。"});
     std::vector<std::vector<std::string>> gap_names(tokens.size());

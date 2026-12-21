@@ -23,7 +23,10 @@ public:
         // Retain thrust margin for spool-up after the throttle starts closing.
         const double projected=n1+std::max(0.0,rise_);
         const double allowance=std::max(0.0,(limit-1.5-projected)*.04);
-        throttle_=std::min({requested,allowance,throttle_+.06*dt});
+        // Ease off before the projected N1 ceiling starts clipping the command.
+        const double target=std::min(requested,.8*allowance);
+        throttle_=std::min({requested,allowance,
+            throttle_+std::clamp(target-throttle_,-.05*dt,.03*dt)});
         return throttle_;
     }
 };
@@ -266,8 +269,8 @@ public:
                 const double target=std::min({leg.limit,envelope,attitude_limit,cap*28/30});
                 const double hard_cap=turning?std::min(turn_limit,cap):cap;
                 const double difference=target-predicted;
-                const double desired_throttle=std::clamp(.025+.09*difference,0.0,.22);
-                throttle_=std::min(desired_throttle,throttle_+.10*dt_ok);
+                const double desired_throttle=std::clamp(.06*difference,0.0,.22);
+                throttle_+=std::clamp(desired_throttle-throttle_,-.05*dt_ok,.03*dt_ok);
                 const double brake=std::clamp(-.9*difference,0.0,1.0);
                 if(speed>=hard_cap||predicted>=hard_cap)throttle_=0;
                 const double braking=speed>=hard_cap?1.0:brake;

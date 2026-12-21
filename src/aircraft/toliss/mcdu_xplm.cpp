@@ -28,6 +28,45 @@ McduScreen McduFmsPort::read_init(int unit) const {
         }
     return s;
 }
+#ifdef _WIN32
+void McduFmsPort::tick_nd(double now,bool usable) {
+    if(nd_due_<0)return;
+    const auto& dest=sampler.plan().destination;
+    auto cancel=[&]{nd_due_=-1;nd_.reset();nd_airport_.clear();};
+    if(!usable){cancel();return;}
+    if(now<nd_due_)return;
+    // In basic mode the command handlers are bound but page navigation is off.
+    if(sampler.busy()||(ready()&&sampler.has_request())||init_reads_[0].fields||init_reads_[1].fields) {
+        if(nd_.deadline)nd_.reset();
+        return;
+    }
+    if(!dest.runway.empty()||dest.airport.empty()) {cancel();return;}
+    if(!nd_.deadline) {
+        char code[32]{};
+        if(auto ref=XPLMFindDataRef("sim/aircraft/view/acf_ICAO"))XPLMGetDatab(ref,code,0,31);
+        const std::string icao(code);
+        if(icao!="A320"&&icao!="A20N"){cancel();return;}
+        nd_airport_=dest.airport;
+        if(!nd_.start(now)) {
+            if(log_event)log_event("ND OCR fallback unavailable");
+            cancel();
+        }
+        return;
+    }
+    if(dest.airport!=nd_airport_) {cancel();return;}
+    auto runway=nd_.result();
+    if(runway.empty()&&now<nd_.deadline)return;
+    if(!runway.empty()) {
+        // Never write OCR back into the primary sampler or its completion latch.
+        nd_plan_=sampler.plan();
+        nd_plan_.destination.runway=runway;
+        nd_source_=sampler.generation();
+        ++nd_changes_;
+    }
+    if(log_event)log_event("ND OCR fallback "+dest.airport+" runway="+(runway.empty()?"unconfirmed":runway));
+    cancel();
+}
+#endif
 void McduFmsPort::tick_direct(double now,bool usable) {
     // Visible INIT reads remain available in all sampling modes.
     for(int unit:{1,2}) {
@@ -48,6 +87,9 @@ void McduFmsPort::tick_direct(double now,bool usable) {
         if(blocked&&!request.retry) {request.retry=1;request.due=now+5;}
         else request={};
     }
+#ifdef _WIN32
+    tick_nd(now,usable);
+#endif
 }
 void McduFmsPort::send(const std::string& suffix) {
     OANS_TRACE_SCOPE();
@@ -89,7 +131,12 @@ int McduFmsPort::activity(XPLMCommandRef command,XPLMCommandPhase phase,void* pt
             p.lights_.finish(XPLMGetElapsedTime(),false);p.light_request_=false;
             p.sampler.discard_request();
         }
-        p.sampler.activity(XPLMGetElapsedTime(),request_sample);
+        const double now=XPLMGetElapsedTime();
+#ifdef _WIN32
+        p.nd_due_=now+2;
+        if(p.nd_.deadline)p.nd_.reset();
+#endif
+        p.sampler.activity(now,request_sample);
         if(init_field)p.sampler.discard_request();
         if(phase==xplm_CommandBegin&&it!=p.observed_.end()&&!it->second.major.empty()) {
             p.major_pages_[it->second.unit-1]=it->second.major;
@@ -212,6 +259,9 @@ void McduFmsPort::tick(double now,bool usable) {
 }
 void McduFmsPort::clear(bool restore) {
     OANS_TRACE_SCOPE();
+#ifdef _WIN32
+    nd_.stop();nd_due_=-1;nd_airport_.clear();nd_plan_={};nd_changes_=nd_source_=0;
+#endif
     finish_detection("fail (disconnected)");
     if(restore&&ready()) {
         const auto page=sampler.saved_page();const auto command=sampler.cancel();
@@ -230,7 +280,7 @@ void McduFmsPort::clear(bool restore) {
     init_reads_={};lights_={};light_request_=light_attempt_=false;light_source_.clear();
 }
 void McduFmsPort::diagnostics(std::ostream& f,double now,bool enabled) const {
-    const auto& plan=sampler.plan();
+    const auto& plan=this->plan();
     f<<"FMS source=MCDU2 enabled="<<enabled<<" bound="<<ready()<<" busy="<<sampler.busy()
      <<" observed="<<plan.observed<<" age="<<sampler.age(now)<<" status="<<sampler.status()
      <<" plan_status="<<plan.reason<<" origin="<<plan.origin.airport<<" departure_runway="<<plan.origin.runway

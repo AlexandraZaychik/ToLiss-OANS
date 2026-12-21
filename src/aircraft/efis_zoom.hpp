@@ -1,5 +1,6 @@
 #pragma once
 
+#include "efis_attachments.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -47,7 +48,8 @@ inline bool has_pair(const std::filesystem::path& path,std::string_view directiv
 }
 } // namespace detail
 
-inline Profile inspect(const std::filesystem::path& root,std::string_view backend,std::string_view icao) {
+inline Profile inspect(const std::filesystem::path& root,std::string_view backend,std::string_view icao,
+                       const std::filesystem::path& acf={}) {
     Profile profile;
     const bool a320=icao=="A320" || icao=="A20N";
     const char* cockpit="cockpit_INN.obj";
@@ -64,15 +66,20 @@ inline Profile inspect(const std::filesystem::path& root,std::string_view backen
         cockpit="objects/cockpit/A330_cockpit.obj";
     } else return profile;
 
+    auto attachments=acf.empty()?Attachments{}:read_attachments(acf);
+    auto object=[&](const std::filesystem::path& conventional) {
+        auto rel=attachments.find(lower_ascii(conventional.filename().string()));
+        return root/(rel.empty()?conventional:rel);
+    };
     bool cockpit_only=false;
-    if(!detail::has_pair(root/cockpit,"ATTR_manip_drag_axis",&cockpit_only))return profile;
+    if(!detail::has_pair(object(cockpit),"ATTR_manip_drag_axis",&cockpit_only))return profile;
     // Only the explicitly marked single-file patch can skip A320 visual checks.
     if(cockpit_only) {
         profile.installation=Installation::cockpit_only;
         return profile;
     }
-    if(a320 && (!detail::has_pair(root/"objects/knobs.obj","ANIM_rotate_begin") ||
-                !detail::has_pair(root/"objects/lamps.obj","ANIM_hide")))return profile;
+    if(a320 && (!detail::has_pair(object("objects/knobs.obj"),"ANIM_rotate_begin") ||
+                !detail::has_pair(object("objects/lamps.obj"),"ANIM_hide")))return profile;
     profile.installation=Installation::full;
     return profile;
 }

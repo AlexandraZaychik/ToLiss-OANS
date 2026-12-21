@@ -31,7 +31,7 @@ inline std::vector<Vec2> taxi_route_suffix(const std::vector<Vec2>& route,Vec2 p
         const auto offset=length(position-point);
         nearest=std::min(nearest,offset);
         const auto alignment=dot(forward,tangent);
-        if(offset>max_offset||alignment<.15||span-along<.01)continue;
+        if(offset>max_offset||alignment<route_forward_alignment||span-along<.01)continue;
         const auto score=offset+.5*(1-alignment);
         if(score>=best)continue;
         best=score;next=i;projected=point;
@@ -45,8 +45,10 @@ inline std::vector<Vec2> taxi_route_suffix(const std::vector<Vec2>& route,Vec2 p
 // Build a private execution track. The route preview and the taxiway graph
 // remain authoritative once the aircraft has merged onto the route.
 inline std::optional<TaxiCapture> plan_taxi_capture(const Airport& airport,const std::vector<Vec2>& route,
-    Vec2 position,double heading,double max_offset=route_taxi_join_metres,double stop_before=95,const Runway* capture_runway=nullptr) {
-    constexpr double min_turn_radius=24;
+    Vec2 position,double heading,double max_offset=route_taxi_join_metres,double stop_before=95,
+    const Runway* capture_runway=nullptr,double entry_speed=0) {
+    // Reserve lateral acceleration margin for tracking corrections during a rolling merge.
+    const double min_turn_radius=std::max(24.0,entry_speed*entry_speed/.65);
     if(route.size()<2||!std::isfinite(heading)||!std::isfinite(position.x)||!std::isfinite(position.y)||
        length(position-route.front())>max_offset)return {};
     const auto angle=heading*pi/180;
@@ -60,13 +62,15 @@ inline std::optional<TaxiCapture> plan_taxi_capture(const Airport& airport,const
         const auto span=length(segment);
         if(span<.1)continue;
         const auto tangent=segment*(1/span);
-        const auto available=std::min(span-1,stop_before-station);
+        const auto available=std::min(span-(entry_speed>0?.01:1),stop_before-station);
         station+=span;
-        if(dot(forward,tangent)<.15)continue;
-        for(double along=1;along<=available;along+=2) {
+        if(dot(forward,tangent)<route_forward_alignment)continue;
+        for(double along=entry_speed>0?std::min(1.0,span*.5):1;along<=available;along+=2) {
             const auto join=a+tangent*along,delta=join-position;
             const auto separation=length(delta);
             if(separation<10||dot(delta,forward)<5||dot(delta,tangent)<6)continue;
+            // Keep a fast S-curve shallow enough to avoid the junction speed limit.
+            if(entry_speed>=10*kt&&dot(delta,tangent)<6*std::abs(cross(tangent,delta)))continue;
             for(auto factor:{.33,.43,.24}) {
                 const auto c1=position+forward*(separation*factor),c2=join-tangent*(separation*factor);
                 const auto lateral=cross(tangent,delta),handle=cross(tangent,c1-position);
@@ -101,18 +105,22 @@ inline std::optional<TaxiCapture> plan_taxi_capture(const Airport& airport,const
 }
 
 inline std::optional<TaxiCapture> capture_auto_taxi_route(const Airport& airport,const RoutePlan& draft,
-    Vec2 position,double heading) {
+    Vec2 position,double heading,double entry_speed=0) {
     if(!draft)return {};
     const bool painted=draft.painted_points.size()>1;
     const auto& route=painted?draft.painted_points:draft.points;
+    auto join=[&](const std::vector<Vec2>& path,double offset) {
+        const double reach=std::max(95.0,entry_speed*11);
+        return plan_taxi_capture(airport,path,position,heading,offset,reach,nullptr,entry_speed);
+    };
     if(draft.position_join_metres) {
         if(!painted&&*draft.position_join_metres>route_taxi_join_metres)return {};
-        return plan_taxi_capture(airport,route,position,heading,painted?55:route_taxi_join_metres);
+        return join(route,painted?55:route_taxi_join_metres);
     }
     const auto suffix=taxi_route_suffix(route,position,heading);
-    if(auto capture=plan_taxi_capture(airport,suffix,position,heading))return capture;
+    if(auto capture=join(suffix,route_taxi_join_metres))return capture;
     if(painted&&length(position-draft.navigation_points.front())<=route_taxi_join_metres)
-        return plan_taxi_capture(airport,route,position,heading,55);
+        return join(route,55);
     return {};
 }
 }

@@ -1,7 +1,6 @@
 /build/
 /dist/
 /output/
-/.idea/
 /zoomInstaller/ZoomInstaller.exe
 /backups/
 __pycache__/

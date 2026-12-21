@@ -143,19 +143,25 @@ class Geometry:
                 + ''.join(f'\nIDX {i}' for i in self.indices)+text[end:])
 
 
-def cylinder(text, geometry=None):
+def cylinder(text, geometry=None, *, calibra=False):
     # Local knob axis points out along -Z. Profile in mm, with rounded
     # shoulders and a smaller cylindrical grip above the wide skirt.
     g = geometry or Geometry.from_obj(text)
     a330 = geometry is not None
     # The A330 panel lip is 2.47 mm above the pivot, with an 11.46 mm bore.
     skirt = 11.25 if a330 else 9.5
+    # Match the A320 grip/skirt ratio while retaining the A332 bore and cap depth.
+    grip_scale = skirt / 9.5 if calibra else 1
     flutes = 14
     segments = flutes*8
     lower = None
 
     def ring(radius, depth, tilt, surface, groove=0, offset=0):
         nonlocal lower
+        if surface != 'base' or radius <= 6.7:
+            radius *= grip_scale
+            groove *= grip_scale
+            offset *= grip_scale
         row = []
         # Duplicate the seam so no triangle interpolates across the whole strip.
         wall = surface == 'wall'
@@ -172,7 +178,10 @@ def cylinder(text, geometry=None):
             px,py = offset+r*x,r*y
             # Neutral, unlit plastic shared by both A330 atlases (2048 UV
             # reference). Keep a margin for mip filtering on the A320 as well.
-            if a330:
+            if calibra:
+                # Blue-grey plastic, clear of markings in both diffuse and LIT.
+                cx,cy,span = 1888,636,18
+            elif a330:
                 cx,cy,span = 1576,319,26
             elif surface=='base':
                 cx,cy,span = 1538,1003,23
@@ -184,7 +193,7 @@ def cylinder(text, geometry=None):
                 u = cx+span*(2*j/segments-1)
                 v = cy+span*(depth-7.6)/12
             else:
-                scale = span/(skirt if surface=='base' else 6.25)
+                scale = span/(skirt if surface=='base' else 6.25*grip_scale)
                 u,v = cx+scale*px,cy+scale*py
             # Keep the cap at the same depth as the cockpit manipulator.
             lift = 2.47*min(1,max(0,(12.5-depth)/(12.5-2.71))) if a330 else 0
@@ -215,7 +224,7 @@ def cylinder(text, geometry=None):
     return grip if geometry is not None else (g.add(text), grip)
 
 
-def lettering(text, parts):
+def lettering(text, parts, *, previous=False):
     g = Geometry.from_obj(text)
     start, tri, _ = parts['dial']
     centers = {'capt': -.47075, 'fo': -.14041}
@@ -279,9 +288,12 @@ ANIM_hide -1000 {low} {ref}
 ANIM_hide {slot+.5} 1000 {ref}
 TRIS {first} {g.ni+len(g.indices)-first}
 ANIM_end""")
-        # Draw only once when both buses are live.
-        for gate in [f'ANIM_hide -1000 19.999998 {bus}[0]',
-                     f'ANIM_hide 20 1000 {bus}[0]\nANIM_hide -1000 19.999998 {bus}[1]']:
+        # ToLiss can report 28 V on both simulator buses with the FCU off.
+        gates = ['ANIM_hide -0.5 0.5 AirbusFBW/FCUAvail']
+        if previous:  # Reproduce unmarked installs for byte-exact migration.
+            gates = [f'ANIM_hide -1000 19.999998 {bus}[0]',
+                     f'ANIM_hide 20 1000 {bus}[0]\nANIM_hide -1000 19.999998 {bus}[1]']
+        for gate in gates:
             lights.extend(['ANIM_begin',gate,*lamps,'ANIM_end'])
     text = g.add(text)
     # Omit both stock dial decals and the separate white arcs when active.
@@ -334,6 +346,7 @@ def validate_obj(text):
 
 
 A330_DIR = 'objects/cockpit/A330_'
+CALIBRA_ROTATED_ZOOM = 'AC8C2050E2D32073BFD6E1B08D27F23326221D0E013A6EC7ACEA2FD6A574DB23'
 A330_INT5 = '05CA7706AA1C10063B6F012D37AA6BDDDF924D36A24177315FB6849099D239AD'
 A330 = {
     'lr-a333': ('94FF983F591BBEAAB6CB34470284C55AA4392CA6CA0A69A95AD48C3BD358C0D3',
@@ -343,8 +356,38 @@ A330 = {
 }
 
 
-def a330_dial(g, ref):
-    # Local +Y points down. Keep the stock labels at 45 degree intervals.
+def calibra_legends(g):
+    # Cover the baked ticks and digits only while the replacement is visible.
+    # Sample a blank vertical strip beside the dial to retain the panel gradient.
+    def quad(points, pixels, depth):
+        ids = [g.vertex((x*.001,y*.001,-depth),(0,0,-1),(u/2048,1-v/2048))
+               for (x,y),(u,v) in zip(points,pixels)]
+        g.indices.extend([ids[0],ids[1],ids[2],ids[0],ids[2],ids[3]])
+
+    # Leave the selector number immediately below the skirt uncovered.
+    outline = [(-21,-5),(-18,-16),(-6,-20),(6,-20),(18,-16),(22,-5),
+               (22,5),(18,16),(9,16),(4,13),(-4,13),(-17,11),(-21,5)]
+    def inner(x,y):
+        k = 11/math.hypot(x,y)
+        return x*k,y*k
+    for a,b in zip(outline,outline[1:]+outline[:1]):
+        points = [a,b,inner(*b),inner(*a)]
+        quad(points,[(613+x*.12,1473.65+y*3.02) for x,y in points],.00265)
+
+    # int4 diffuse and LIT share these glyph bounds at 2048 reference size.
+    digits = [(622,1467,636,1480),(633,1431,649,1444),(670,1417,686,1430),
+              (709,1431,725,1444),(722,1467,744,1480),(709,1504,731,1517)]
+    for slot,(l,t,r,b) in enumerate(digits):
+        a = math.radians(slot*36)
+        radius = 20.8 if slot>=4 else 19.1
+        x,y = -radius*math.cos(a),-radius*math.sin(a)
+        w,h = (r-l)*.16,(b-t)*.16
+        quad([(x-w,y-h),(x+w,y-h),(x+w,y+h),(x-w,y+h)],
+             [(l,t),(r,t),(r,b),(l,b)],.00282)
+
+
+def a330_dial(g, ref, calibra=True, *, previous=False):
+    # Local +Y points down.
     def polygon(points, pixel, depth):
         ids = [g.vertex((x*.001,y*.001,-depth),(0,0,-1),
                         ((pixel[0]+.5)/2048,1-(pixel[1]+.5)/2048)) for x,y in points]
@@ -352,17 +395,32 @@ def a330_dial(g, ref):
             g.indices.extend([ids[0],ids[j-1],ids[j]])
 
     def mark(slot, lit):
-        a = math.radians(slot*45)
+        depth = (.00285 if calibra else .0027) + (.00025 if lit else 0)
+        pixel = (767,61) if lit else (1899,0)
+        if not previous and slot < 0:
+            # Align the square beside ZOOM, clear of the skirt and selector ID.
+            polygon([(-13.5,7.5),(-10.5,7.5),(-10.5,10.5),(-13.5,10.5)], pixel, depth)
+            return
+        if calibra and slot < 0:
+            # Scale the A320 square with the skirt, keeping its edges panel-aligned.
+            k = 11.25 / 9.5
+            polygon([(x*k,y*k) for x,y in [(-11,7.7),(-8.4,7.7),(-8.4,10.3),(-11,10.3)]],
+                    pixel, depth)
+            return
+        a = math.radians(slot*(36 if calibra else 45))
         c,s = -math.cos(a),-math.sin(a)
         shape = [(11.6,-1.25),(14.1,-1.25),(14.1,1.25),(11.6,1.25)] if slot<0 else [
             (11.6,-1.3),(14.25,0),(11.6,1.3)]
-        polygon([(c*r-s*t,s*r+c*t) for r,t in shape],
-                (767,61) if lit else (1899,0), .00295 if lit else .0027)
+        if calibra:
+            shape = [(r+1,t*1.12) for r,t in shape]
+        polygon([(c*r-s*t,s*r+c*t) for r,t in shape],pixel,depth)
 
     start = g.ni+len(g.indices)
+    if calibra:
+        calibra_legends(g)
     for slot in range(-1,6):
         mark(slot,False)
-    # Stroke lettering below the square in the unused lower-left sector.
+    left,top = (-24.25,7.5) if not previous else ((-24.5,9.4) if calibra else (-16,11.6))
     for i,letter in enumerate('ZOOM'):
         strokes = {'Z':[0,1,2,3], 'O':[0,1,3,2,0], 'M':[2,0,4,1,3]}[letter]
         points = [(0,0),(2.1,0),(0,3),(2.1,3),(1.05,1.8)]
@@ -371,8 +429,8 @@ def a330_dial(g, ref):
             u,v = points[k]
             scale = .21/math.hypot(u-x,v-y)
             dx,dy = (y-v)*scale,(u-x)*scale
-            polygon([(a+i*3-16,b+11.6) for a,b in
-                     [(x-dx,y-dy),(u-dx,v-dy),(u+dx,v+dy),(x+dx,y+dy)]],(44,1351),.0027)
+            polygon([((a+i*3)*(1 if previous else .85)+left,b+top) for a,b in
+                     [(x-dx,y-dy),(u-dx,v-dy),(u+dx,v+dy),(x+dx,y+dy)]],(44,1351),.00285 if calibra else .0027)
     lines = [f'TRIS {start} {g.ni+len(g.indices)-start}',f'ATTR_light_level 0 1 {READY} 1500']
     lamps = []
     for slot in range(-1,6):
@@ -389,13 +447,15 @@ def a330_dial(g, ref):
     return '\n'.join(lines)
 
 
-def a330_patch(path, text):
+def a330_patch(path, text, *, calibra=False, previous=False):
+    # Both aircraft share the 36-degree dial. Reproduce older meshes for migration.
+    calibra = not previous or calibra
     body = path.endswith('int4.obj')
     cockpit = path.endswith('cockpit.obj')
     if body:
         counts = next(l.split() for l in text.splitlines() if l.startswith('POINT_COUNTS'))
         g = Geometry(int(counts[1]),int(counts[4]))
-        grip = cylinder(text,g)
+        grip = cylinder(text,g,calibra=calibra)
     for side,suffix in [('capt',''),('fo','_copilot')]:
         ref = 'calibra/efis/range_'+side
         start = text.index('ANIM_rotate_begin\t0\t0\t-1\tsim/cockpit2/EFIS/map_range'+suffix+'\n')
@@ -403,10 +463,11 @@ def a330_patch(path, text):
         stock = text[start:end]
         active = []
         if body:
-            active.append(a330_dial(g,ref))
+            active.append(a330_dial(g,ref,calibra,previous=previous))
         if cockpit or body:
-            active.extend([f'ANIM_rotate_begin 0 0 -1 {ref}', 'ANIM_rotate_key -5 225',
-                           'ANIM_rotate_key 0 0','ANIM_rotate_key 5 -225','ANIM_rotate_end'])
+            sweep = 180 if calibra else 225
+            active.extend([f'ANIM_rotate_begin 0 0 -1 {ref}', f'ANIM_rotate_key -5 {sweep}',
+                           'ANIM_rotate_key 0 0',f'ANIM_rotate_key 5 -{sweep}','ANIM_rotate_end'])
             if cockpit:
                 active.extend([f'ATTR_manip_drag_axis rotate_large 0.100000 0 0 -5 5 {ref}',
                                'ATTR_manip_wheel 1',stock[stock.index('TRIS'):]])
@@ -471,7 +532,7 @@ def profile(root):
                    A330_DIR+'int5.obj':A330_INT5}
 
 
-def patched(path, source, expected):
+def patched(path, source, expected, *, legacy=False, previous=False):
     full_a320 = ORIGINAL.get(path) == expected
     if not full_a320 and digest(source) != expected:
         raise ValueError(f'Unsupported or modified aircraft file: {path}')
@@ -481,13 +542,13 @@ def patched(path, source, expected):
     if model:
         result = toliss_cockpit(text, model)
     elif path.startswith(A330_DIR):
-        result = a330_patch(path,text)
+        result = a330_patch(path,text,calibra=not legacy and expected in A330['calibra-a332'], previous=previous or legacy)
     else:
         if 'calibra/efis/' in text or (b'\r\n' in source and '\n' in source.decode(encoding).replace('\r\n','')):
             raise ValueError(f'Already patched or mixed line endings: {path}')
         validate_obj(text)
         parts = targets(path, text)
-        result = lettering(text, parts) if path.endswith('lamps.obj') else knobs(text, path=='cockpit_INN.obj', parts)
+        result = lettering(text, parts, previous=previous) if path.endswith('lamps.obj') else knobs(text, path=='cockpit_INN.obj', parts)
     validate_obj(result)
     return result.replace('\n','\r\n' if b'\r\n' in source else '\n').encode(encoding)
 
@@ -533,6 +594,12 @@ def apply(aircraft, backup, files, restore=False, obj_only=False):
         generated = {p:patched(p, originals[p], files[p]) for p in paths}
         for p in paths:
             if old[p] not in (originals[p], generated[p]):
+                if files[p] == A330['calibra-a332'][1] and digest(old[p]) == CALIBRA_ROTATED_ZOOM:
+                    continue
+                if (p.startswith(A330_DIR) or p=='objects/lamps.obj') and old[p] == patched(p, originals[p], files[p], previous=True):
+                    continue
+                if files[p] in A330['calibra-a332'] and old[p] == patched(p, originals[p], files[p], legacy=True):
+                    continue
                 raise ValueError(f'OBJ changed since backup, refusing to overwrite: {p}')
         if not restore:
             save_originals(aircraft, originals)

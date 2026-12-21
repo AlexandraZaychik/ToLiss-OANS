@@ -1,5 +1,8 @@
 #pragma once
 #include "mcdu.hpp"
+#ifdef _WIN32
+#include "nd_capture.hpp"
+#endif
 #include "fms_source.hpp"
 #include "fms_light_capture.hpp"
 #include <XPLMDataAccess.h>
@@ -21,11 +24,26 @@ public:
     void tick_direct(double now,bool usable) override;
     void clear(bool restore) override;
     bool ready() const override {return !text_.empty();}
-    const FmsPlan& plan() const override {return sampler.plan();}
+    const FmsPlan& plan() const override {
+#ifdef _WIN32
+        if(nd_plan_.observed&&nd_source_==sampler.generation()&&sampler.plan().destination.runway.empty())
+            return nd_plan_;
+#endif
+        return sampler.plan();
+    }
     const std::string& status() const override {return sampler.status();}
-    unsigned generation() const override {return sampler.generation();}
+    unsigned generation() const override {return sampler.generation()+nd_changes_;}
     void diagnostics(std::ostream&,double now,bool enabled) const override;
 private:
+    unsigned nd_changes_=0;
+#ifdef _WIN32
+    NdCapture nd_;
+    double nd_due_=-1;
+    unsigned nd_source_=0;
+    FmsPlan nd_plan_;
+    std::string nd_airport_;
+    void tick_nd(double now,bool usable);
+#endif
     bool light_mode_=false,light_request_=false,light_attempt_=false;
     FmsLightCapture lights_;
     std::string light_source_;

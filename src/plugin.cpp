@@ -18,6 +18,7 @@
 #include "gl_platform.hpp"
 #include "core.hpp"
 #include "route_plan.hpp"
+#include "aircraft_limits.hpp"
 #include "route_clip.hpp"
 #include "auto_taxi.hpp"
 #include "btv_rollout.hpp"
@@ -63,7 +64,7 @@
 
 using namespace oans;
 namespace {
-constexpr const char* version="0.5.2";
+constexpr const char* version="0.5.4";
 constexpr float white[3]={1,1,1},cyan[3]={.20f,.90f,1},green[3]={0,1,0},amber[3]={1,.65f,0};
 constexpr float taxi_yellow[3]={.95f,.83f,0},magenta[3]={1,.35f,1};
 AtlasFont map_font;
@@ -195,6 +196,7 @@ Config config;
 double status_bar_height() {return config.status_bar&&!config.test?stus_bar_height:0;}
 FmsPort fms_port;
 const aircraft::Backend* aircraft_backend=nullptr;
+char route_minimum_class=0;
 bool ff767_nd() {return aircraft_backend&&std::strcmp(aircraft_backend->id,"ff767")==0;}
 bool plan_airport_supported() {
     return ff767_nd()||(aircraft_backend&&uses_airbus_flight_phases(aircraft_backend->id));
@@ -578,7 +580,7 @@ std::string form_encode(const std::string& input) {
 #ifdef _WIN32
 std::string post_overpass(const char* host,const std::string& body) {
     const std::wstring wide_host(host,host+std::strlen(host));
-    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.5.2 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WinHttpHandle session{WinHttpOpen(L"ToLissOANS/0.5.4 airport-map",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                       WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
     if(!session.value)throw std::runtime_error(winhttp_error("WinHttpOpen"));
     if(!WinHttpSetTimeouts(session.value,10000,10000,20000,45000))
@@ -1137,14 +1139,16 @@ void inspect_model() {
     OANS_TRACE_SCOPE();
     const bool previous_profile=profile_ok,previous_ready=aircraft_ok;
     char name[512]={},path[2048]={};XPLMGetNthAircraftModel(0,name,path);
-    aircraft_dir=std::filesystem::u8path(path).parent_path();
+    const auto acf_path=std::filesystem::u8path(path);
+    aircraft_dir=acf_path.parent_path();
     char icao[32]={};if(dr("icao").id)XPLMGetDatab(dr("icao").id,icao,0,31);
     std::string profile_error;
     const std::string aircraft_icao(icao);
-    zoom_profile=efis_zoom::inspect(aircraft_dir,aircraft_backend?aircraft_backend->id:"",aircraft_icao);
+    route_minimum_class=aircraft_limits::taxiway_class(route_key(aircraft_icao));
+    zoom_profile=efis_zoom::inspect(aircraft_dir,aircraft_backend?aircraft_backend->id:"",aircraft_icao,acf_path);
     if(aircraft_backend && std::strcmp(aircraft_backend->id,"toliss")==0 && (aircraft_icao=="A320"||aircraft_icao=="A20N"))
         log(zoom_profile.installed()?"A320 EFIS ZOOM detected":"A320 EFIS ZOOM absent or incomplete, using legacy ND controls");
-    const auto envelope=aircraft_geometry::load_envelope(aircraft_backend?aircraft_backend->id:"",aircraft_icao,std::filesystem::u8path(path));
+    const auto envelope=aircraft_geometry::load_envelope(aircraft_backend?aircraft_backend->id:"",aircraft_icao,acf_path);
     runway_advisory.set_envelope(envelope);
     log("RWY AHEAD envelope family="+std::string(aircraft_backend?aircraft_backend->id:"NONE")+
         " ICAO="+aircraft_icao+" nose_m="+std::to_string(envelope.nose)+" tail_m="+std::to_string(envelope.tail)+
@@ -2963,7 +2967,9 @@ void write_taxi_controls(const TaxiControl& control,double elapsed=0) {
         // Use the same tiller and low-power mapping as the online ToLiss test.
         const float tiller=static_cast<float>(std::copysign(
             std::pow(std::min(1.0,std::abs(control.steering)/75),1/2.535),control.steering));
-        const float power=control.throttle<=0?0:static_cast<float>(std::min(.145,.061+.38*control.throttle));
+        // Blend in the low-power offset over the first 8% instead of stepping off idle.
+        const float power=static_cast<float>(std::min(.145,
+            .061*std::clamp(control.throttle/.08,0.0,1.0)+.38*control.throttle));
         float inputs[]={power,power,0,0,power};
         XPLMSetDataf(taxi_refs.steer.id,tiller);
         XPLMSetDatavf(taxi_refs.throttle.id,inputs,0,5);
@@ -3242,6 +3248,12 @@ std::shared_ptr<const Airport> route_airport(const std::string& icao,RouteMessag
         message={"Could not read airport scenery.","无法读取机场地景。"};return {};
     }
 }
+double route_heading_deg() {
+    return dr("psi").numeric()?value("psi"):std::numeric_limits<double>::quiet_NaN();
+}
+double route_ground_speed_mps() {
+    return dr("speed").numeric()?value("speed"):std::numeric_limits<double>::quiet_NaN();
+}
 void toggle_auto_taxi() {
     using State=AutoTaxi::State;
     if(auto_taxi.state==State::holding) {release_auto_taxi();return;}
@@ -3262,7 +3274,9 @@ void toggle_auto_taxi() {
     auto data=route_airport(parsed.icao,taxi_message);
     if(!data)return;
     const auto position=local(value("lat"),value("lon"),data->lat,data->lon);
-    const auto draft=make_route_plan(*data,route_query,position,false,true);
+    const double heading=route_heading_deg();
+    const double speed=route_ground_speed_mps();
+    const auto draft=make_route_plan(*data,route_query,position,false,true,heading,speed,route_minimum_class);
     if(!draft) {
         taxi_message={draft.error,draft.error_chinese};return;
     }
@@ -3274,12 +3288,18 @@ void toggle_auto_taxi() {
     }
     bool running=false;
     for(int i=0;i<taxi_refs.engine_count;++i)running|=taxi_refs.running.get(i)>0;
-    const double speed=value("speed");
     const bool parked=taxi_parking_brake_set();
-    if(!taxi_data_valid()||speed>2*kt||!running||!taxi_levers_within(taxi_idle_lever_limit)||taxi_pilot_braking()||
+    const bool rolling=speed>.15;
+    if(speed>AutoTaxi::straight_limit) {
+        taxi_message={"Slow to 30 kt or less to engage auto taxi.","请减速至 30 kt 以内再接入自动滑行。"};return;
+    }
+    if(rolling&&parked) {
+        taxi_message={"Parking brake set while moving.","滑行中驻车刹车已设置，无法接入。"};return;
+    }
+    if(!taxi_data_valid()||!running||!taxi_levers_within(rolling?BtvTaxiHandoff::lever_limit:taxi_idle_lever_limit)||taxi_pilot_braking()||
        (!parked&&(taxi_refs.left_brake.get()>.05||taxi_refs.right_brake.get()>.05))) {
-        taxi_message={"Use normal sim speed, engines running, idle thrust and pedals released, below 2 kt.",
-            "请在正常模拟速度下启动发动机、收至慢车、松开刹车踏板，并减速至 2 kt 以下。"};return;
+        taxi_message={"Check sim speed, engines, thrust levers and brakes.",
+            "请检查模拟速度、发动机、油门杆及刹车踏板。"};return;
     }
     const auto n1=taxi_peak_n1();
     if(!n1) {
@@ -3288,23 +3308,24 @@ void toggle_auto_taxi() {
     if(*n1>=TaxiN1Governor::limit) {
         taxi_message={"Wait until engine N1 is below 35%.","请等待发动机 N1 低于 35%。"};return;
     }
-    const double heading=value("psi");
     const bool painted=draft.painted_points.size()>1;
     const auto release_parking=parked?XPLMFindCommand(taxi_refs.toliss?"toliss_airbus/park_brake_release":
         taxi_refs.zibo?"laminar/B738/push_button/park_brake_on_off":"sim/flight_controls/park_brake_release"):nullptr;
     if(parked&&!release_parking) {
         taxi_message={"Parking brake release command unavailable.","驻车刹车解除指令不可用。"};return;
     }
-    const auto capture=capture_auto_taxi_route(*data,draft,position,heading);
+    const auto capture=capture_auto_taxi_route(*data,draft,position,heading,rolling?speed:0);
     if(!capture) {
-        taxi_message={"No drivable forward join to the route.","当前位置无法向前低速接入路线。"};return;
+        taxi_message={"No forward join. Slow down or move closer to the centerline.","无法向前接入路线，请减速或靠近中线。"};return;
     }
     const auto& track=capture->track;
     const auto capture_end=capture->metres;
     const auto direction=track[1]-track[0];
     const double alignment=std::remainder(std::atan2(direction.x,direction.y)*180/pi-heading,360.0);
     AutoTaxi controller;
-    if(std::abs(alignment)>70||!controller.arm(track,position,speed,draft.follows_markings,capture_end,painted)) {
+    const auto merge_speed=std::clamp(speed+.5*kt,4*kt,AutoTaxi::straight_limit);
+    const bool sampled=draft.follows_markings||(rolling&&capture_end>0);
+    if(std::abs(alignment)>70||!controller.arm(track,position,speed,sampled,capture_end,painted,merge_speed)) {
         taxi_message={"Align with the route and check for tight reversals.",
             "请对准路线方向，并检查前方是否含急掉头。"};return;
     }
@@ -3313,7 +3334,7 @@ void toggle_auto_taxi() {
     }
     auto_taxi=std::move(controller);
     taxi_refs.airport_data=std::move(data);
-    acquire_auto_taxi(*n1,release_parking);
+    acquire_auto_taxi(*n1,release_parking,rolling);
 }
 void update_auto_taxi(double elapsed) {
     if(!taxi_active())return;
@@ -3388,7 +3409,7 @@ void update_auto_taxi(double elapsed) {
             const auto target=std::to_string(static_cast<int>(std::lround(control.target/kt)));
             const auto n1_status=" / N1 "+std::to_string(static_cast<int>(std::lround(*n1)))+"%";
             taxi_message={(auto_taxi.joining()?"Joining taxiway / ":"Auto taxi / ")+speed+" kt / target "+target+" kt"+n1_status,
-                (auto_taxi.joining()?"低速接入滑行道 / 地速 ":"自动滑行 / 地速 ")+speed+" kt / 目标 "+target+" kt"+n1_status};break;
+                (auto_taxi.joining()?"接入滑行道 / 地速 ":"自动滑行 / 地速 ")+speed+" kt / 目标 "+target+" kt"+n1_status};break;
         }
         case AutoTaxi::State::stopping:
             taxi_message={"Auto taxi braking.","自动滑行正在制动。"};break;
@@ -3435,7 +3456,7 @@ void disarm_btv_taxi() {
 void prepare_btv_taxi() {
     if(!btv_form.auto_taxi_armed||!btv_form.target)return;
     const auto& data=*btv_form.airport_data;
-    const auto draft=make_route_plan(data,route_query);
+    const auto draft=make_route_plan(data,route_query,std::nullopt,false,false,std::nullopt,std::nullopt,route_minimum_class);
     if(!btv_taxi_route_matches(draft,btv_form.fields)) {
         disarm_btv_taxi();
         btv_form.error=!draft.error.empty()?RouteMessage{draft.error,draft.error_chinese}:
@@ -3500,7 +3521,7 @@ void activate_route_plan(const std::string& query) {
     if(!aircraft_ok)return;
     std::optional<Vec2> position;
     if(aircraft_position_ready())position=local(value("lat"),value("lon"),airport->lat,airport->lon);
-    auto candidate=make_route_plan(*airport,query,position);
+    auto candidate=make_route_plan(*airport,query,position,false,false,route_heading_deg(),route_ground_speed_mps(),route_minimum_class);
     if(!candidate) {
         route_message={std::move(candidate.error),std::move(candidate.error_chinese)};
         if(route_plan) {
@@ -3551,9 +3572,11 @@ void fill_route_gaps() {
     if(!data)return;
     std::optional<Vec2> position;
     if(position_ready)position=local(value("lat"),value("lon"),data->lat,data->lon);
-    auto planned=make_route_plan(*data,route_query,position,true);
+    const auto heading=route_heading_deg();
+    const auto speed=route_ground_speed_mps();
+    auto planned=make_route_plan(*data,route_query,position,true,false,heading,speed,route_minimum_class);
     if(!planned.error.empty()) {route_message={planned.error,planned.error_chinese};return;}
-    const auto filled=make_route_plan(*data,planned.expanded_input,position);
+    const auto filled=make_route_plan(*data,planned.expanded_input,position,false,false,heading,speed,route_minimum_class);
     if(!filled) {
         route_message={"Could not fill in a usable taxi route. Check the route items.",
             "无法补全可用的滑行路线，请检查路线项目。"};return;
@@ -3672,7 +3695,10 @@ void route_draw(XPLMWindowID w,void*) {
 }
 void route_key_input(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key,void*,int losing) {
     if(losing){finish_speed_edit();route_focused=route_dragging=false;route_anchor=route_caret;return;}
-    if(!enabled||!XPLMGetWindowIsVisible(w)||!(flags&xplm_DownFlag))return;
+    if(!enabled||!XPLMGetWindowIsVisible(w)||(flags&xplm_UpFlag))return;
+    // XPLM repeats carry neither Down nor Up. Only repeat deletion in the route field.
+    const bool deleting=key==8||virtual_key==XPLM_VK_DELETE;
+    if(!(flags&xplm_DownFlag)&&(speed_focused||!deleting))return;
     if(speed_focused) {
         if(key==27){speed_focused=false;blur_route_field();}
         else if(key==13)blur_route_field();
@@ -3729,7 +3755,7 @@ void route_key_input(XPLMWindowID w,char key,XPLMKeyFlags flags,char virtual_key
         }
         return;
     }
-    if(key==8||virtual_key==XPLM_VK_DELETE) {
+    if(deleting) {
         const auto previous_size=route_query.size();
         if(!route_erase_selection()) {
             if(key==8&&route_caret>0)route_query.erase(--route_caret,1);

@@ -1,0 +1,33 @@
+# Build the in-memory recognizer offline. Never launch an OCR process from XP.
+set(archive "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ocrad-0.29.tar.lz")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${archive}")
+file(SHA256 "${archive}" digest)
+if(NOT digest STREQUAL "11200cc6b0b7ba16884a72dccb58ef694f7aa26cd2b2041e555580f064d2d9e9")
+  message(FATAL_ERROR "Unexpected GNU Ocrad 0.29 archive")
+endif()
+set(ocr "${CMAKE_CURRENT_BINARY_DIR}/ocrad-0.29")
+file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+# Changes to the build copy, 2026-12-19: disable unused PNG I/O and use
+# the same upper_num filter as the ND prototype (not exposed in the C API).
+file(READ "${ocr}/page_image_io.cc" io)
+string(REPLACE "  else if( read_check_png_sig8( f, first_byte ) )\n    { read_png( f, 8, invert ); return; }" "" io "${io}")
+foreach(bits IN ITEMS 1 8)
+  string(REPLACE "write_png( f, ${bits} ); return true;" "return false;" io "${io}")
+endforeach()
+file(CONFIGURE OUTPUT "${ocr}/memory_io.cc" CONTENT "${io}" @ONLY)
+file(READ "${ocr}/ocradlib.cc" lib)
+string(REPLACE "    Textpage * const textpage =" "    if( ocrdes->control.filters.empty() ) ocrdes->control.filters.emplace_back( Filter::upper_num );\n    Textpage * const textpage =" lib "${lib}")
+file(CONFIGURE OUTPUT "${ocr}/nd_ocradlib.cc" CONTENT "${lib}" @ONLY)
+set(ocr_sources common segment mask rational rectangle track iso_8859 ucs user_filter
+    page_image memory_io bitmap blob profile feats feats_test0 feats_test1 character
+    character_r11 character_r12 character_r13 textline textline_r2 textblock textpage nd_ocradlib)
+list(TRANSFORM ocr_sources PREPEND "${ocr}/")
+list(TRANSFORM ocr_sources APPEND ".cc")
+add_library(ocrad STATIC ${ocr_sources})
+target_include_directories(ocrad PUBLIC "${ocr}")
+if(MSVC)
+  target_compile_options(ocrad PRIVATE /MP /source-charset:.1252)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(ocrad PRIVATE -finput-charset=ISO-8859-1)
+endif()
+target_compile_definitions(ocrad PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

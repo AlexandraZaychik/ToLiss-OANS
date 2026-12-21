@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "aircraft_limits.hpp"
 #include "route_plan.hpp"
 #include "auto_taxi.hpp"
 #include "btv_taxi_handoff.hpp"
@@ -28,12 +29,13 @@ const char* fixture=
  "1300 30.002 120.010 90 gate jets Unknown\r\n"
  "1201 30.0 120.02 both 1\r\n1201 30.001 120.02 both 2\r\n"
  "1201 29.999 120.025 both 3\r\n1201 30.0 120.025 both 4\r\n"
- "1202 1 2 twoway taxiway A1\r\n1202 3 4 oneway taxiway ENTRY_ONLY\r\n"
+ "1202 1 2 twoway taxiway_C A1\r\n1202 3 4 oneway taxiway_B ENTRY_ONLY\r\n"
  "1202 1 4 twoway runway 09/27\r\n99";
 
 int main(){try{
     scenario("airport/parse-index-load");
     std::istringstream in(fixture);auto a=read_airport(in);
+    verify(a.edges.size()==3&&a.edges[0].max_class=='C'&&a.edges[1].max_class=='B',"read taxiway size codes");
     verify(a.icao=="ZTEST"&&a.header_id=="XZ0001"&&a.iata=="TST"&&a.runways.size()==2,"ICAO authority and reciprocal runways");
     verify(a.runways[0].displaced==100&&a.runways[1].displaced==50&&a.runways[0].stopway_start==123&&a.runways[1].stopway_start==45,"directional threshold and stopway geometry");
     verify(a.pavements.size()==1&&a.pavements[0].rings.size()==2&&a.pavements[0].rings[0].size()>4&&a.stands.size()==4,"holes, curves and C-F stand filtering");
@@ -122,9 +124,54 @@ int main(){try{
     verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L").error=="Current aircraft position is not available yet.","PPOS rejects unavailable position");
     verify(make_route_plan(route,"PPOS-L1-A-A1-RW02L",Vec2{60,151}).error=="Current position is too far from taxiway L1.","PPOS rejects a taxiway too far away");
     verify(make_route_plan(route,"L1-PPOS",Vec2{60,8}).error=="PPOS can only be the first route item.","PPOS is reserved for the start of a route");
+    {
+        auto sized=route;
+        const auto required=aircraft_limits::taxiway_class("B738");
+        sized.edges[0].max_class='C';
+        sized.edges[1].max_class='B';
+        sized.edges[2].max_class='E';
+        verify(required=='C'&&!make_route_plan(sized,"512 L1 A A1 RW02L",{},false,false,{},{},required),
+            "737 cannot use a B segment in a named route");
+        const auto plan=[&]{return make_route_plan(sized,"PPOS ... RW02L",Vec2{60,8},true,false,{},{},required);};
+        verify(!plan(),"gap planning cannot use a B segment");
+        sized.edges.push_back({2,3,false,false,"D1",'D'});
+        const auto alternate=plan();
+        verify(alternate&&alternate.expanded_input.find("D1")!=std::string::npos,"737 takes the C D E route");
+    }
     const auto departure=make_route_plan(route,"[ZTST] ppos ... rw02l",Vec2{60,8},true);
     verify(departure.expanded_input=="[ZTST] PPOS L1 A A1 RW02L"&&
         make_route_plan(route,departure.expanded_input,Vec2{60,8}),"planning fills the missing taxiways with an applicable route");
+    const Vec2 at_gate{-8,2};
+    const auto gate_plan=make_route_plan(route,"[ZTST] PPOS ... RW02L",at_gate,true,false,270,0);
+    const auto gate_preview=make_route_plan(route,gate_plan.expanded_input,at_gate,false,false,270,0);
+    verify(gate_plan.expanded_input==departure.expanded_input&&gate_preview&&
+        gate_preview.start_stand=="Gate512Heavy"&&!gate_preview.position_join_metres&&
+        length(gate_preview.points.front()-route.stands.front().pos)<1e-6,
+        "parked PPOS uses the stand connector despite facing away and preserves PPOS for replay");
+    verify(!make_route_plan(route,gate_plan.expanded_input,Vec2{5,0},false,true,270,1)&&
+        !make_route_plan(route,gate_plan.expanded_input,Vec2{15,0},false,true,270,0),
+        "moving near the stand or stopped beyond it restores the forward constraint");
+    const auto pushed=make_route_plan(route,gate_plan.expanded_input,Vec2{15,0},false,true,90,0);
+    verify(pushed&&pushed.start_stand.empty()&&pushed.position_join_metres&&
+        length(pushed.points.front()-Vec2{15,0})<1e-6,"after pushback PPOS starts from the current position");
+    // The nearer A7 is behind a northbound aircraft. Both exits lead
+    // east to the same runway, whose preferred entry is at A7.
+    Airport forks;
+    forks.nodes={{1,{0,0}},{2,{0,240}},{3,{150,0}},{4,{150,240}}};
+    forks.edges={{1,2,false,false,"A"},{1,3,false,false,"A7"},{2,4,false,false,"A8"}};
+    forks.runways={{"36","18",{150,0},{150,1000},45}};
+    paint_join(forks,forks.nodes.at(2),forks.nodes.at(1),forks.nodes.at(3));
+    paint_join(forks,forks.nodes.at(1),forks.nodes.at(2),forks.nodes.at(4));
+    const Vec2 between{0,90};
+    const auto north=make_route_plan(forks,"PPOS ... RW36",between,true,false,0);
+    const auto south=make_route_plan(forks,"PPOS ... RW36",between,true,false,180);
+    verify(north.expanded_input=="PPOS A A8 RW36"&&south.expanded_input=="PPOS A A7 RW36",
+        "heading takes priority over a nearer entry behind PPOS");
+    verify(make_route_plan(forks,north.expanded_input,between,false,false,0)&&
+        !make_route_plan(forks,south.expanded_input,between,false,false,0),
+        "replaying the explicit route respects the first leg direction");
+    verify(!make_route_plan(route,"PPOS ... A A1 RW02L",Vec2{100,0},true,false,270),
+        "an empty initial gap cannot bypass heading at a junction");
     const auto partial=make_route_plan(route,"512 L1...A1 RW02L",std::nullopt,true);
     verify(partial.expanded_input=="512 L1 A A1 RW02L","planning keeps explicitly supplied stands, taxiways and runway");
     verify(!make_route_plan(p,"PPOS ... C",Vec2{150,50},true)&&
@@ -369,6 +416,19 @@ int main(){try{
     verify(std::abs(std::atan2(capture_first.x,capture_first.y)*180/pi-10)<4,"approach starts along the aircraft heading");
     verify(taxi.arm(capture->track,{},0,true,capture->metres)&&taxi.joining(),"auto taxi arms on the approach");
     verify(taxi.update({},10,0,0,.025,15,60).target<=4*kt,"forward approach uses a low speed target");
+    RoutePlan rolling_route;
+    rolling_route.points={{0,0},{10,0},{10,160}};
+    rolling_route.position_join_metres=10;
+    rolling_route.painted_points={{10,0},{10,160}};
+    const auto merge=capture_auto_taxi_route(apron,rolling_route,{},0,15*kt);
+    verify(merge&&merge->metres>60&&taxi.arm(merge->track,{},15*kt,true,merge->metres,true,15.5*kt),
+        "rolling taxi merges from ten metres off the centerline on a shallow curve");
+    const auto initial=taxi.update({},0,0,15*kt,.025,15,60);
+    verify(taxi.joining()&&initial.brake==0&&initial.steering>0&&initial.target>=15*kt,
+        "a clear rolling merge starts steering without a low-speed brake pulse");
+    rolling_route.painted_points={{10,0},{10,35}};
+    verify(!capture_auto_taxi_route(apron,rolling_route,{},0,15*kt),
+        "a short remaining centerline cannot accommodate a fast offset merge");
     apron.pavements={
         {1,{{{-10,-10},{3,-10},{3,170},{-10,170}}}},
         {1,{{{12,-10},{30,-10},{30,170},{12,170}}}},

@@ -23,6 +23,15 @@ try {
         & (Join-Path $PSScriptRoot 'test-suite.ps1') -UnitOnly -SdkRoot $SdkRoot -CompilerDirectory $CompilerDirectory
         if ($LASTEXITCODE -ne 0) { throw 'Pruned test suite failed' }
     }
+    # Use the same pinned in-memory OCR library as the CMake plugin target.
+    $ocrBuild = Join-Path $buildDir 'pruned'
+    if ($SkipTests) {
+        & cmake -S $projectRoot -B $ocrBuild -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$CompilerDirectory/gcc.exe" "-DCMAKE_CXX_COMPILER=$CompilerDirectory/g++.exe" "-DCMAKE_MAKE_PROGRAM=$CompilerDirectory/mingw32-make.exe" "-DSDK_ROOT=$SdkRoot" -DCMAKE_BUILD_TYPE=Release
+        if ($LASTEXITCODE -ne 0) { throw 'Ocrad configuration failed' }
+    }
+    & cmake --build $ocrBuild --parallel 4 --target ocrad
+    if ($LASTEXITCODE -ne 0) { throw 'Ocrad compilation failed' }
+    $ocrArgs = @("-I$ocrBuild/ocrad-0.29",(Join-Path $ocrBuild 'libocrad.a'))
     & $compiler @common 'src/core.cpp' 'tools/dsf_buildings_probe.cpp' @dsfArgs '-o' (Join-Path $buildDir 'dsf_buildings_probe.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Runtime DSF probe compilation failed' }
     & $compiler @common 'src/fms.cpp' 'src/aircraft/lr/mcdu.cpp' 'tools/lr_fms_probe.cpp' '-o' (Join-Path $buildDir 'lr_fms_probe.exe')
@@ -37,7 +46,7 @@ try {
         $packageDir = Join-Path $projectRoot ('dist/'+$packageName)
         New-Item -ItemType Directory -Force (Join-Path $packageDir '64') | Out-Null
         $flavorArgs = if($flavor -eq 'Debug'){@('-DOANS_DEBUG=1','-Og','-g','-fno-omit-frame-pointer')}else{@('-DOANS_DEBUG=0','-O2','-s')}
-        & $compiler @common @flavorArgs '-shared' '-DIBM=1' '-DAPL=0' '-DLIN=0' '-DXPLM200' '-DXPLM210' '-DXPLM300' '-DXPLM301' '-DXPLM303' '-DNOMINMAX' "-I$SdkRoot\CHeaders\XPLM" 'src/core.cpp' 'src/runway_ahead.cpp' 'src/fms.cpp' 'src/aircraft/toliss/mcdu.cpp' 'src/aircraft/backend.cpp' 'src/aircraft/magknight/backend.cpp' 'src/aircraft/ff767/backend.cpp' 'src/aircraft/falcon8x/backend.cpp' 'src/aircraft/toliss/backend.cpp' 'src/aircraft/zibo/backend.cpp' 'src/aircraft/zibo/fms_xplm.cpp' 'src/aircraft/lr/backend.cpp' 'src/aircraft/lr/mcdu.cpp' 'src/aircraft/lr/mcdu_xplm.cpp' 'src/aircraft/toliss/mcdu_xplm.cpp' 'src/nd_ui.cpp' 'src/plugin.cpp' 'src/aircraft/toliss/profile.cpp' @luaArgs @dsfArgs (Join-Path $SdkRoot 'Libraries\Win\XPLM_64.lib') '-lopengl32' '-lglu32' '-lgdi32' '-lwinhttp' '-o' (Join-Path $packageDir '64\win.xpl')
+        & $compiler @common @flavorArgs '-shared' '-DIBM=1' '-DAPL=0' '-DLIN=0' '-DXPLM200' '-DXPLM210' '-DXPLM300' '-DXPLM301' '-DXPLM303' '-DNOMINMAX' "-I$SdkRoot\CHeaders\XPLM" 'src/core.cpp' 'src/runway_ahead.cpp' 'src/fms.cpp' 'src/aircraft/toliss/mcdu.cpp' 'src/aircraft/backend.cpp' 'src/aircraft/magknight/backend.cpp' 'src/aircraft/ff767/backend.cpp' 'src/aircraft/falcon8x/backend.cpp' 'src/aircraft/toliss/backend.cpp' 'src/aircraft/zibo/backend.cpp' 'src/aircraft/zibo/fms_xplm.cpp' 'src/aircraft/lr/backend.cpp' 'src/aircraft/lr/mcdu.cpp' 'src/aircraft/lr/mcdu_xplm.cpp' 'src/aircraft/toliss/mcdu_xplm.cpp' 'src/nd_ui.cpp' 'src/plugin.cpp' 'src/aircraft/toliss/profile.cpp' @luaArgs @dsfArgs @ocrArgs (Join-Path $SdkRoot 'Libraries\Win\XPLM_64.lib') '-lopengl32' '-lglu32' '-lgdi32' '-lwinhttp' '-o' (Join-Path $packageDir '64\win.xpl')
         if ($LASTEXITCODE -ne 0) { throw 'Native plugin compilation failed' }
         Copy-Item -LiteralPath (Join-Path $projectRoot 'config.ini') -Destination $packageDir -Force
         Copy-Item -LiteralPath (Join-Path $projectRoot 'config') -Destination $packageDir -Recurse -Force

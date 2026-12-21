@@ -773,13 +773,11 @@ local LIGHT_CLASS = { [101] = "cl", [105] = "cl", [107] = "cl", [108] = "cl", [1
 local RAMP_STRIPE_START, RAMP_STRIPE_END = -4.0, 38.1
 
 local function add_ramp_stripes(G, placements)
-    local axes = {}
     local tolerance = 0.65
     for _, placement in ipairs(placements) do
         local x, y = G.W(placement[1], placement[2])
         local heading = placement[3] * D2R
         local dx, dy = math.sin(heading), math.cos(heading)
-        axes[#axes + 1] = {x, y, dx, dy}
         local ax, ay = x + dx * RAMP_STRIPE_START, y + dy * RAMP_STRIPE_START
         local bx, by = x + dx * RAMP_STRIPE_END, y + dy * RAMP_STRIPE_END
         local xmin, xmax = math.min(ax, bx) - tolerance, math.max(ax, bx) + tolerance
@@ -826,7 +824,6 @@ local function add_ramp_stripes(G, placements)
         add_gap(start, RAMP_STRIPE_END)
         geo_tick(#G.tl)
     end
-    return axes
 end
 
 function build_geo(apt, ramp_stripes)
@@ -1133,10 +1130,10 @@ function build_geo(apt, ramp_stripes)
         if not e.rwy then add_chunks(G.tw_net, { e.x1, e.x2 }, { e.y1, e.y2 }) end
     end
 
-    local stripe_axes = add_ramp_stripes(G, ramp_stripes or {})
+    add_ramp_stripes(G, ramp_stripes or {})
 
     ---------------------------------------------------------------------------
-    -- Parkpositionen: Flaechen (grau, ueberlappende zusammengefasst), gerade Einfahrlinien, Namen
+    -- Parkpositionen: Flaechen (grau, ueberlappende zusammengefasst), Namen
     ---------------------------------------------------------------------------
     S.status = "Map " .. apt.icao .. ": stands ..."
     -- Spannweite / Laenge [m] je ICAO-Kategorie
@@ -1390,50 +1387,6 @@ function build_geo(apt, ramp_stripes)
                 end)
                 G.stand_lbls[#G.stand_lbls + 1] = { x = sx / #grp, y = sy / #grp, text = table.concat(names, "_"), names = names, n = #names }
             end
-        end
-    end
-
-    -- Gerade Einfahrlinien fuer Positionen ohne eigene gemalte Linie (entlang der Positionsrichtung)
-    if ns > 0 then
-        local painted = {}
-        if not no_paint then for i, c in ipairs(G.tl) do painted[i] = c end end
-        local made = {}
-        for _, st in ipairs(stands) do
-            local has = false
-            for _, stripe in ipairs(stripe_axes) do
-                local dx, dy = stripe[3], stripe[4]
-                local x, y = st.x - stripe[1], st.y - stripe[2]
-                local along = x * dx + y * dy
-                if math.abs(x * dy - y * dx) < 3 and math.abs(st.fx * dx + st.fy * dy) > 0.98 and
-                   along >= RAMP_STRIPE_START - 8 and along <= RAMP_STRIPE_END + 8 then
-                    has = true
-                    break
-                end
-            end
-            for _, c in ipairs(painted) do
-                if has then break end
-                if st.x > c.minx - 15 and st.x < c.maxx + 15 and st.y > c.miny - 15 and st.y < c.maxy + 15 then
-                    for k = 1, #c.xs do
-                        if (c.xs[k] - st.x) ^ 2 + (c.ys[k] - st.y) ^ 2 < 225 then has = true; break end
-                    end
-                end
-            end
-            -- gleiche Linie schon vorhanden (MARS auf einer Achse)?
-            if not has then
-                for _, m in ipairs(made) do
-                    local qx, qy = st.x - m.x, st.y - m.y
-                    local lat = math.abs(qx * m.rx + qy * m.ry)
-                    if lat < 4 and (st.fx * m.fx + st.fy * m.fy) > 0.99 then has = true; break end
-                end
-            end
-            if not has then
-                local L = (st.hit and st.hit <= st.len + 45) and st.hit or st.tail
-                local xs, ys = { st.x, st.x - st.fx * L }, { st.y, st.y - st.fy * L }
-                add_chunks(G.tl, xs, ys)
-                add_chunks(G.tl_m, xs, ys)
-                made[#made + 1] = st
-            end
-            geo_tick(#painted + #stripe_axes + 20)
         end
     end
 
