@@ -17,6 +17,20 @@ int main() {
         auto copy=[&](int n) {lua_settop(L,0);lua_pushinteger(L,n);std::vector<oans::A350Vertex> out;buffer.copy(L,out);return out;};
         scenario("lua/nonfinite-payload");
         run("native_draw_reset(); native_draw_tri(1,2,3,4,5,0/0,0,0,0)",false);copy(0);
+        scenario("lua/map-clipping-and-budget");
+        run("native_map_triangle(0,0,10,0,0,0/0,1,0,0,0,6)",false);copy(0);
+        run("local c,n=native_map_triangle(-10,10,10,10,10,30,1,0,0,0,3); assert(c==12 and n==3)");
+        auto clipped=copy(3);
+        verify(clipped[0].x==0&&clipped[0].y==560&&clipped[1].x==0&&clipped[1].y==580,
+               "clipped fan preserves winding and projects into panel pixels");
+        run("native_draw_reset(); local c,n=native_map_line(-20,5,-5,5,1,1,0,0,0,18); assert(c==0 and n==0)");
+        run("local c,n=native_map_line(1,1,1,1,1,1,0,0,0,18); assert(c==8 and n==0)");
+        run("local c,n=native_map_line(0,0,1,1,1,1,0,0,0,17); assert(c==8 and n==0)");copy(0);
+        run("local c,n=native_map_line(-20,5,-5,5,0xff123456,1,10,0,0,18); assert(c==8 and n==18)");
+        auto line=copy(18);
+        verify(line[0].x==-21&&line[0].y==591&&line[0].rgba==0xff123456&&line[8].rgba==0x123456,
+               "map margin, square caps and transparent AA");
+        run("native_draw_reset()");
         scenario("lua/capacity-count-reset");
         run("for i=1,60000 do native_draw_tri(1,2,3,4,5,6,0,0,0) end");copy(180000);
         run("native_draw_tri(1,2,3,4,5,6,0,0,0)",false);copy(180000);

@@ -398,11 +398,16 @@ std::optional<IndexEntry> nearest_canonical(const std::vector<IndexEntry>& entri
     return std::nullopt;
 }
 AirportProximityIndex::AirportProximityIndex(std::vector<IndexEntry> canonical):entries_(std::move(canonical)) {
+    codes_.reserve(entries_.size());
+    for(const auto& entry:entries_)codes_.insert(entry.icao);
     by_latitude_.reserve(entries_.size());
     for(std::size_t i=0;i<entries_.size();++i)if(std::isfinite(entries_[i].lat))by_latitude_.push_back(i);
     std::sort(by_latitude_.begin(),by_latitude_.end(),[this](std::size_t a,std::size_t b) {
         return entries_[a].lat<entries_[b].lat;
     });
+}
+bool AirportProximityIndex::contains_icao(const std::string& code) const {
+    return !code.empty()&&codes_.count(upper(code))!=0;
 }
 std::optional<IndexEntry> AirportProximityIndex::nearest(double lat,double lon,double radius) const {
     if(!std::isfinite(lat)||!std::isfinite(lon)||!(radius>0))return std::nullopt;

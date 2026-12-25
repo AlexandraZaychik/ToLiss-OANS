@@ -19,7 +19,15 @@ enum {GL_MODELVIEW_MATRIX,GL_PROJECTION_MATRIX,GL_VIEWPORT,GL_POLYGON_MODE,GL_CU
 PanelTrace panel_trace[3];std::uint64_t panel_trace_generation=1;
 bool enabled=true,nd_on[2]={true,true},map_text=false,profile_ok=true,aircraft_ok=true;
 double now=0,heartbeat=0,render_gain=1;int pass=2;unsigned pass_count[3]={};
-struct {bool nd=true;} config;
+struct {bool nd=true,test=false;} config;
+bool a350_ui=true,show_switch=true;
+bool oans_switch_visible(int){return show_switch;}
+bool ff767_nd(){return false;}
+bool three_stage_nd(){return false;}
+namespace magknight::display {constexpr double half_overlay_top=300;}
+double render_aspect=1;
+std::array<double,4> nd_render_uv(int){return {0,0,1,1};}
+void probe_nd(int){}
 std::string status;
 bool overlays[2]={true,true},warning_nd[2]={},warning_pfd[2]={};
 int overlay_checks=0,warning_checks=0,queries=0,matrix_queries=0,diagnostic_queries=0;
@@ -44,14 +52,14 @@ struct Backend {
  double brightness(int,int,bool) const{return .5;}
 } backend;
 Backend* aircraft_backend=&backend;int aircraft_data=0;
-void rect(double,double,double,double,const float*){++clears;}
+void clear_nd_rect(double,double,double,double){++clears;}
 void render_rect(double,double,double w,double,int side,bool){++nd_draws;last_draw_width=w;if(warning_nd[side])++nd_warnings;}
 void render_advisory_rect(double,double,double w,double,int,bool pfd){last_draw_width=w;if(pfd)++pfd_warnings;else ++nd_warnings;}
 void log(const std::string&){}void display_log(const std::string&){}
 #include "gauge_draw_under_test.hpp"
 void reset(){
  for(auto& t:panel_trace)t=PanelTrace{};
- panel_trace_generation=1;enabled=true;config.nd=true;
+ panel_trace_generation=1;enabled=true;config.nd=true;show_switch=true;
  overlays[0]=overlays[1]=true;nd_on[0]=nd_on[1]=true;
  warning_nd[0]=warning_nd[1]=warning_pfd[0]=warning_pfd[1]=false;
  now=heartbeat=0;pass=2;viewport[2]=viewport[3]=4096;model_width=4096;
@@ -68,6 +76,12 @@ int main(){try {
  check(queries==0&&clears==0&&state_scopes==0,"unchecked maps have no clear-pass work");
  warning_pfd[0]=true;draw();check(queries==0,"PFD warning must not activate clear pass");
  pass=2;draw();check(nd_draws==2&&pfd_warnings==1,"final pass preserves unchecked checkboxes and PFD warning");
+ reset();nd_on[0]=nd_on[1]=show_switch=false;draw();
+ check(queries==0&&state_scopes==0,"hidden switches need no GL on inactive maps");
+ warning_nd[1]=warning_pfd[0]=true;draw();
+ check(nd_draws==0&&nd_warnings==1&&pfd_warnings==1,"hidden switches retain independent alerts");
+ nd_on[0]=true;draw();
+ check(nd_draws==1&&nd_warnings==2&&pfd_warnings==2,"only active side draws a map");
  reset();overlays[0]=overlays[1]=false;warning_nd[0]=true;warning_pfd[1]=true;draw();
  check(nd_draws==0&&nd_warnings==1&&pfd_warnings==1&&state_scopes==1,"independent warnings survive unavailable overlays");
  reset();warning_nd[0]=true;draw();check(nd_warnings==1,"overlay owns ND warning, no duplicate independent draw");

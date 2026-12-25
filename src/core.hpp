@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace oans {
@@ -118,8 +119,10 @@ std::optional<IndexEntry> nearest_canonical(const std::vector<IndexEntry>& index
 class AirportProximityIndex {
     std::vector<IndexEntry> entries_;
     std::vector<std::size_t> by_latitude_;
+    std::unordered_set<std::string> codes_;
 public:
     AirportProximityIndex()=default;
+    bool contains_icao(const std::string& code) const;
     explicit AirportProximityIndex(std::vector<IndexEntry> canonical);
     const std::vector<IndexEntry>& entries() const {return entries_;}
     std::optional<IndexEntry> nearest(double lat,double lon,double radius=airport_search_radius) const;

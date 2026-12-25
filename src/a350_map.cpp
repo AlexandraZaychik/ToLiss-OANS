@@ -48,6 +48,16 @@ bool A350View::reusable_with(const A350View& o) const {
     const double compass_turn=std::abs(std::remainder(mag-o.mag,360))*pi/180*600;
     return translation+rotation<error_px&&ownship+rotation+plane_turn<error_px&&compass_turn<error_px;
 }
+bool A350View::compass_reusable_with(const A350View& o) const {
+    if(mode!=o.mode||range!=o.range||width!=o.width||radius!=o.radius||
+       anchor.x!=o.anchor.x||anchor.y!=o.anchor.y||boeing_full_compass!=o.boeing_full_compass||
+       detail_quality!=o.detail_quality)return false;
+    // NDUI.compass rotates PLAN by map angle and ARC/ROSE by magnetic heading.
+    // Measure against the last build so subpixel turns cannot accumulate unseen.
+    const double turn=mode==2||mode==3?std::remainder(mag-o.mag,360)*pi/180:
+                                      std::remainder(angle-o.angle,2*pi);
+    return std::abs(turn)*std::max(600.,radius+40)<.05;
+}
 bool A350View::same_map_content(const A350View& o) const {
     if(simple_stand_names!=o.simple_stand_names||detail_quality!=o.detail_quality||boeing_full_compass!=o.boeing_full_compass)return false;
     if(runway_ahead.size()!=o.runway_ahead.size())return false;
@@ -72,6 +82,10 @@ struct A350Map::Impl {
     struct Cache {bool ready=false,motion_deferred=false;int layer=0;double time=0,deferred_time=0;
         std::int64_t deferred_frame=-1;A350View view;std::vector<A350Vertex> vertices,label_vertices;A350CacheStats stats;std::vector<A350RunwayLabel> labels;};
     std::array<Cache,4> cache;
+    std::array<Cache,3> compass,aircraft;
+    std::int64_t captain_frame=-1;
+    Vec2 captain_center{};
+    double captain_angle=0;
     double last_base_motion_time=-1;
     std::int64_t last_base_motion_frame=-1;
     std::array<A350Switch,3> switches;
@@ -198,6 +212,17 @@ bool A350View::base_reusable_with(const A350View& o) const {
     return same_map_content(o)&&length(center-o.center)*scale+
         std::abs(std::remainder(angle-o.angle,2*pi))*std::max(600.,radius)<1.;
 }
+int A350Map::display_slot(int side,const A350View& view,std::int64_t frame,bool interactive) {
+    auto& p=*p_;
+    if(side==0) {
+        p.captain_frame=interactive?-1:frame;
+        p.captain_center=view.center;p.captain_angle=view.angle;
+    } else if(side==1&&!interactive&&frame>=0&&frame==p.captain_frame&&
+              view.center.x==p.captain_center.x&&view.center.y==p.captain_center.y&&
+              view.angle==p.captain_angle&&p.cache[0].ready&&p.cache[0].layer==1&&
+              p.cache[0].view.same_map_content(view))return 0;
+    return side;
+}
 const std::vector<A350Vertex>& A350Map::render_base(int side,const A350View& view,double now,bool interactive,std::int64_t frame) {
     auto& cache=p_->cache.at(side);
     const bool motion_only=cache.ready&&cache.layer==1&&cache.view.same_map_content(view)&&
@@ -207,8 +232,13 @@ const std::vector<A350Vertex>& A350Map::render_base(int side,const A350View& vie
         const bool same_frame=frame>=0?frame==p_->last_base_motion_frame:std::abs(now-p_->last_base_motion_time)<1e-6;
         const bool deferred_this_frame=frame>=0?frame==cache.deferred_frame:std::abs(now-cache.deferred_time)<1e-6;
         const bool stagger=same_frame&&(!cache.motion_deferred||deferred_this_frame);
-        if(cache.view.base_reusable_with(view)||(!interactive&&(age<.1-1e-9||stagger))) {
-            if(stagger&&age>=.1-1e-9&&!cache.motion_deferred) {
+        // The texture is reprojected every frame. During gentle turns defer
+        // re-laying labels while translation is subpixel and tilt stays small.
+        const bool gentle=age<.2-1e-9&&length(cache.view.center-view.center)*view.scale<1&&
+            std::abs(std::remainder(cache.view.angle-view.angle,2*pi))<=.5*pi/180;
+        const bool due=age>=.1-1e-9&&!gentle;
+        if(cache.view.base_reusable_with(view)||(!interactive&&(!due||stagger))) {
+            if(stagger&&due&&!cache.motion_deferred) {
                 cache.motion_deferred=true;cache.deferred_time=now;cache.deferred_frame=frame;
             }
             ++cache.stats.hits;return cache.vertices;
@@ -228,18 +258,24 @@ const std::vector<A350Vertex>& A350Map::render_dynamic(const A350View& view) {
     // The tiny dynamic layer has its own buffer and never invalidates the base.
     return render_impl(3,view,2);
 }
-const std::vector<A350Vertex>& A350Map::render_compass(const A350View& view) {
-    return render_impl(3,view,3);
+const std::vector<A350Vertex>& A350Map::render_compass(const A350View& view,int side) {
+    auto& cache=p_->compass.at(side);
+    if(cache.ready&&cache.view.compass_reusable_with(view))return cache.vertices;
+    return render_impl(side,view,3);
 }
-const std::vector<A350Vertex>& A350Map::render_aircraft(const A350View& view) {
-    return render_impl(3,view,4);
+const std::vector<A350Vertex>& A350Map::render_aircraft(const A350View& view,int side) {
+    auto& cache=p_->aircraft.at(side);
+    if(cache.ready&&cache.view.reusable_with(view))return cache.vertices;
+    return render_impl(side,view,4);
 }
 const std::vector<A350Vertex>& A350Map::render_impl(int side,const A350View& view,int layer) {
     OANS_TRACE_SCOPE();
     OANS_TRACE("A350 render side="+std::to_string(side)+" mode="+std::to_string(view.mode)+" range="+std::to_string(view.range)+" scale="+std::to_string(view.scale));
     if(side<0||side>=4)throw std::out_of_range("A350 map side");
     if(!std::isfinite(view.scale)||view.scale<=0||!std::isfinite(view.angle))throw std::invalid_argument("A350 view scale/angle");
-    auto& p=*p_;auto& cache=p.cache[side];
+    auto& p=*p_;
+    auto& cache=layer==3?p.compass.at(side):layer==4?p.aircraft.at(side):p.cache[side];
+    cache.ready=false;
     p.draw_buffer.detail_quality(view.detail_quality);
     const auto started=std::chrono::steady_clock::now();
     auto L=p.L;lua_settop(L,0);lua_getglobal(L,"a350_render");
@@ -249,7 +285,8 @@ const std::vector<A350Vertex>& A350Map::render_impl(int side,const A350View& vie
     p.points(view.crosses);p.points(view.flags);
     lua_pushnumber(L,view.radius>0?view.radius:(view.mode==3?370:245));lua_pushnumber(L,view.bottom);
     p.string(view.fms_airport);p.string(view.fms_runway);p.alerts(view.runway_ahead);lua_pushboolean(L,view.alert_blink);
-    lua_pushboolean(L,view.outside_plan);p.string(view.map_runway);p.traffic(view.traffic);
+    lua_pushboolean(L,view.outside_plan);p.string(view.map_runway);
+    if(layer==0||layer==2||layer==4)p.traffic(view.traffic);else lua_pushnil(L);
     lua_pushboolean(L,view.position_valid);lua_pushboolean(L,view.simple_stand_names);lua_pushinteger(L,layer);
     lua_pushinteger(L,view.detail_quality);lua_pushnumber(L,view.width);lua_pushboolean(L,view.boeing_full_compass);p.check(lua_pcall(L,29,3,0));
     OANS_TRACE("Lua a350_render complete; reading buffers");

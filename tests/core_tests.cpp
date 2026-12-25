@@ -43,6 +43,8 @@ int main(){try{
     {std::ofstream out(file,std::ios::binary);out<<fixture;}
     auto index=scan_index(file);verify(index.size()==1&&load_airport(index[0]).icao==a.icao&&index[0].city=="Test City","index offset and metadata survive CRLF input");
     auto lower=index[0];lower.file="lower";lower.longest=9999;
+    const AirportProximityIndex lookup({index[0]});
+    verify(lookup.contains_icao("ztest")&&!lookup.contains_icao("")&&!lookup.contains_icao("XXXX"),"airport button ICAO membership");
     verify(canonical_index({index[0],lower}).size()==1&&find_airport({index[0],lower},"ZTEST")->file==file,"preferred scenery owns duplicate identity");
     std::filesystem::remove(file);
 

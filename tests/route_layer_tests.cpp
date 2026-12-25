@@ -37,6 +37,40 @@ int main(int argc,char** argv) {
         scenario("map/787-compass-inward");
         view.mag=180;
         const auto airbus_compass=map.render_compass(view);
+        {
+            const auto combined=map.render_dynamic(view);
+            auto split=airbus_compass;
+            const auto& symbols=map.render_aircraft(view);
+            split.insert(split.end(),symbols.begin(),symbols.end());
+            verify(split.size()==combined.size(),"split layer vertex count");
+            for(size_t i=0;i<split.size();++i) {
+                const auto& a=split[i];const auto& b=combined[i];
+                verify(a.x==b.x&&a.y==b.y&&a.u==b.u&&a.v==b.v&&a.rgba==b.rgba,"split layer draw order and vertices");
+            }
+            auto moved=view;moved.center.y+=10;moved.traffic.clear();
+            verify(view.compass_reusable_with(moved)&&!view.reusable_with(moved),"traffic and translation only update aircraft");
+            moved.mag+=.1;
+            verify(!view.compass_reusable_with(moved),"ARC updates on turns");
+            auto north=view;north.mode=4;moved=north;moved.angle+=.01;
+            verify(!north.compass_reusable_with(moved),"PLAN updates with map orientation");
+            verify(map.display_slot(0,view,10,false)==0,"captain owns primary slot");
+            map.render_base(0,view,1,false,10);
+            verify(map.display_slot(1,view,10,false)==0,"matching NDs share base in the same frame");
+            verify(map.display_slot(1,view,11,false)==1&&map.display_slot(1,view,10,true)==1,"independent frame or interaction");
+            moved=view;moved.range*=2;
+            verify(map.display_slot(1,moved,10,false)==1,"different ranges keep separate textures");
+            moved=view;moved.center.x+=1;
+            verify(map.display_slot(1,moved,10,false)==1,"different centers keep separate textures");
+            const auto builds=map.cache_stats(0).builds;
+            moved=view;moved.angle+=.3*pi/180;
+            map.render_base(0,moved,1.1,false,13);
+            verify(map.cache_stats(0).builds==builds,"gentle turn reprojects the existing base");
+            map.render_base(0,moved,1.2,false,16);
+            verify(map.cache_stats(0).builds==builds+1,"gentle turn refreshes by 200 ms");
+            moved.angle+=.6*pi/180;
+            map.render_base(0,moved,1.3,false,19);
+            verify(map.cache_stats(0).builds==builds+2,"larger turn retains 100 ms refresh");
+        }
         auto boeing=view;boeing.boeing_full_compass=true;
         verify(!view.same_map_content(boeing),"787 compass selection invalidates cached content");
         const auto boeing_compass=map.render_compass(boeing);

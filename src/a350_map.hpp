@@ -30,6 +30,7 @@ struct A350View {
     bool boeing_full_compass=false;
     int detail_quality=4; // 0=ultra, 1=max, 2=xhigh, 3=high, 4=medium, 5=low
     bool reusable_with(const A350View& o) const;
+    bool compass_reusable_with(const A350View& o) const;
     bool same_map_content(const A350View& o) const;
     bool base_reusable_with(const A350View& o) const;
 };
@@ -54,7 +55,9 @@ public:
     A350Map(const A350Map&)=delete;
     A350Map& operator=(const A350Map&)=delete;
     const std::vector<A350Vertex>& render(int side,const A350View& view);
-    // Motion-only refreshes: >= 1 virtual pixel, 10 Hz. Stagger simultaneous
+    // Call immediately before render_base. Identical NDs can use one pair of textures.
+    int display_slot(int side,const A350View& view,std::int64_t frame,bool interactive);
+    // Motion-only refreshes: >= 1 virtual pixel, up to 10 Hz (5 Hz on gentle turns). Stagger simultaneous
     // sides by one frame; content/interaction/coverage bypass the timer.
     const std::vector<A350Vertex>& render_base(int side,const A350View& view,double now,bool interactive=false,
                                               std::int64_t frame=-1);
@@ -68,8 +71,8 @@ public:
     const std::vector<A350Vertex>& render_dynamic(const A350View& view);
     // Split dynamic output so route overlays can sit above the compass and
     // every map label while remaining beneath ownship and traffic symbols.
-    const std::vector<A350Vertex>& render_compass(const A350View& view);
-    const std::vector<A350Vertex>& render_aircraft(const A350View& view);
+    const std::vector<A350Vertex>& render_compass(const A350View& view,int side=0);
+    const std::vector<A350Vertex>& render_aircraft(const A350View& view,int side=0);
     const std::vector<A350RunwayLabel>& runway_labels(int side) const;
     const A350Switch& oans_switch(bool on,bool partial=false) const;
     const std::vector<A350Vertex>& cursor(Vec2 at,bool horizontal=false,bool yellow=false);

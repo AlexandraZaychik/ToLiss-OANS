@@ -1361,22 +1361,24 @@ void display_airport(int id) {
     s.menu=false;
     s.initial_dropdown=s.airport_dropdown=false;
 }
-UiModel ui_model() {
+UiModel ui_model(Panel panel=Panel::closed) {
     UiModel m;m.index_ready=index_ready;m.profile=profile_ok;m.manual=manual_airport;
     m.bottom_inset=status_bar_height();m.scale_button=zoom_uses_buttons()&&!config.test;
+    for(int i=0;i<4;++i)m.features[i]=&map_features[i];
+    if(panel==Panel::closed)return m;
     m.database=airport_database_status;
     m.status=status;
     const auto& plan=fms_port.plan();m.fms_status=fms_port.status();
-    if(plan.observed&&index_ready) {
-        if(find_airport(active_airport_index().entries(),plan.origin.airport))m.fms_origin=plan.origin.airport;
-        if(find_airport(active_airport_index().entries(),plan.destination.airport))m.fms_destination=plan.destination.airport;
-        if(find_airport(active_airport_index().entries(),plan.alternate))m.fms_alternate=plan.alternate;
+    if(panel==Panel::airport&&plan.observed&&index_ready) {
+        const auto& index=active_airport_index();
+        if(index.contains_icao(plan.origin.airport))m.fms_origin=plan.origin.airport;
+        if(index.contains_icao(plan.destination.airport))m.fms_destination=plan.destination.airport;
+        if(index.contains_icao(plan.alternate))m.fms_alternate=plan.alternate;
     }
     if(airport) {m.code=(airport->icao_explicit?"":"IDENT ")+airport->icao+(airport->iata.empty()?"":" "+airport->iata);m.name=airport->name;m.runways=static_cast<int>(airport->runways.size());
         m.pavements=static_cast<int>(airport->pavements.size());m.stands=static_cast<int>(airport->stands.size());m.taxiways=static_cast<int>(airport->edges.size());
         if(a350_map){const auto st=a350_map->stats();m.terminals=st.terminals;m.buildings=st.buildings;}}
     if(index_ready)m.airports=static_cast<int>(active_airport_index().entries().size());
-    for(int i=0;i<4;++i)m.features[i]=&map_features[i];
     if(airport&&runway_index>=0)m.runway=airport->runways[runway_index].name;
     return m;
 }
@@ -1401,7 +1403,7 @@ void ui_action(int id,UiAction action,int arg=0) {
         case UiAction::next_page:scroll_airports(s,3);break;
         case UiAction::display_airport:display_airport(id);break;
         case UiAction::fms_airport: {
-            const auto model=ui_model();const auto code=arg==0?model.fms_origin:arg==1?model.fms_destination:model.fms_alternate;
+            const auto model=ui_model(Panel::airport);const auto code=arg==0?model.fms_origin:arg==1?model.fms_destination:model.fms_alternate;
             if(code.empty())break;
             const auto entry=find_airport(active_airport_index().entries(),code);
             if(entry) {s.query.clear();s.results={*entry};s.selection=0;display_airport(id);}
@@ -1540,7 +1542,7 @@ void filter_aircraft_controls(int id,UiFrame& frame) {
 void draw_controls(int id) {
     OANS_TRACE_SCOPE();
     const float fill[]={.102f,.102f,.102f},edge[]={.55f,.55f,.55f},selected[]={.235f,.235f,.235f},dim[]={.65f,.65f,.68f};
-    auto frame=nd_controls(views[id],ui_model());
+    auto frame=nd_controls(views[id],ui_model(views[id].panel));
     filter_aircraft_controls(id,frame);
     const float status_bg[]={.40f,.40f,.48f},yellow[]={1,1,0},black[]={0,0,0};
     auto selector_text=[&](const UiControl& c,double x,double y,double width,double cap,const float* normal) {
@@ -1760,36 +1762,38 @@ void draw_map(int id,bool nd) {
                 input.fms_airport=plan.destination.airport;input.fms_runway=plan.destination.runway;
             }
         }
-        const auto& vertices=a350_map->render_base(id,input,XPLMGetElapsedTime(),captured_view==id||input_owner==id,XPLMGetCycleNumber());
-        if(texture_maps[id].lock()!=a350_map) {
-            map_textures[id].invalidate();map_label_textures[id].invalidate();texture_maps[id]=a350_map;
+        const auto frame=XPLMGetCycleNumber();
+        const bool interactive=captured_view==id||input_owner==id;
+        const int slot=a350_map->display_slot(id,input,frame,interactive);
+        const auto& vertices=a350_map->render_base(slot,input,XPLMGetElapsedTime(),interactive,frame);
+        if(texture_maps[slot].lock()!=a350_map) {
+            map_textures[slot].invalidate();map_label_textures[slot].invalidate();texture_maps[slot]=a350_map;
         }
         XPLMSetGraphicsState(0,1,0,0,1,0,0);XPLMBindTexture2d(map_font.texture(),0);
-        if(nd_aspect(id)==1&&map_textures[id].update(vertices,map_font.texture(),a350_map->cache_stats(id).builds,XPLMGenerateTextureNumbers))
-            map_textures[id].draw(render_gain,XPLMBindTexture2d,a350_map->base_view(id),input);
-        else MapTexture::draw_fallback(vertices,render_gain,a350_map->base_view(id),input);
+        if(nd_aspect(id)==1&&map_textures[slot].update(vertices,map_font.texture(),a350_map->cache_stats(slot).builds,XPLMGenerateTextureNumbers))
+            map_textures[slot].draw(render_gain,XPLMBindTexture2d,a350_map->base_view(slot),input);
+        else MapTexture::draw_fallback(vertices,render_gain,a350_map->base_view(slot),input);
         // Alert fill sits over surfaces but below the independently cached labels.
         const auto& fill=a350_map->render_alert_fill(input);
         XPLMSetGraphicsState(0,1,0,0,1,0,0);XPLMBindTexture2d(map_font.texture(),0);
         if(!fill.empty())draw_a350_vertices(fill,render_gain);
-        const auto& labels=a350_map->base_labels(id);
-        if(nd_aspect(id)==1&&map_label_textures[id].update(labels,map_font.texture(),a350_map->cache_stats(id).builds,XPLMGenerateTextureNumbers,true))
-            map_label_textures[id].draw(render_gain,XPLMBindTexture2d,a350_map->base_view(id),input);
+        const auto& labels=a350_map->base_labels(slot);
+        if(nd_aspect(id)==1&&map_label_textures[slot].update(labels,map_font.texture(),a350_map->cache_stats(slot).builds,XPLMGenerateTextureNumbers,true))
+            map_label_textures[slot].draw(render_gain,XPLMBindTexture2d,a350_map->base_view(slot),input);
         else {
             XPLMBindTexture2d(map_font.texture(),0);
-            MapTexture::draw_fallback(labels,render_gain,a350_map->base_view(id),input);
+            MapTexture::draw_fallback(labels,render_gain,a350_map->base_view(slot),input);
         }
-        graphics();
-        const bool planned_route=!route_quads.empty();
-        const auto& dynamic=planned_route?a350_map->render_compass(input):a350_map->render_dynamic(input);
+        const auto& compass=a350_map->render_compass(input,slot);
         XPLMSetGraphicsState(0,1,0,0,1,0,0);
-        XPLMBindTexture2d(map_font.texture(),0);draw_a350_vertices(dynamic,render_gain);graphics();
-        if(planned_route) {
+        XPLMBindTexture2d(map_font.texture(),0);draw_a350_vertices(compass,render_gain);
+        if(!route_quads.empty()) {
+            graphics();
             draw_route_plan(id,m,header_bottom);
-            const auto& aircraft=a350_map->render_aircraft(input);
             XPLMSetGraphicsState(0,1,0,0,1,0,0);
-            XPLMBindTexture2d(map_font.texture(),0);draw_a350_vertices(aircraft,render_gain);graphics();
+            XPLMBindTexture2d(map_font.texture(),0);
         }
+        draw_a350_vertices(a350_map->render_aircraft(input,slot),render_gain);graphics();
     } else {
         const bool loading=airport_map_loading;
         const bool mk_loading=nd&&three_stage_nd()&&loading;
@@ -1944,8 +1948,8 @@ void draw_map(int id,bool nd) {
             if(pick)text((b.l+b.r-map_text_width("WPT",9))*.5,y+8,"WPT",white,b.r-b.l-4,9);
         }
     }
-    if(a350_ui&&!(config.test&&nd)) {
-        const auto& notice=a350_ui->plan_notice(mode,airport&&airport_outside_active_plan(fms_port.plan(),airport->icao));
+    if(a350_ui&&mode==4&&airport&&!(config.test&&nd)&&airport_outside_active_plan(fms_port.plan(),airport->icao)) {
+        const auto& notice=a350_ui->plan_notice(mode,true);
         XPLMSetGraphicsState(0,1,0,0,1,0,0);XPLMBindTexture2d(map_font.texture(),0);
         draw_a350_vertices(notice,render_gain);graphics();
     }
@@ -2112,8 +2116,8 @@ int gauge_draw(XPLMDrawingPhase,int,void*) {
             const char* blocked=nd_overlay_blocked(side);
             overlay[side]=blocked[0]=='\0';
             trace.blocked[side]=blocked[0]?blocked:(nd_on[side]?"":"SIDE MAP SWITCH OFF");
-            // Pass 1 only clears enabled maps. Pass 2 also handles the switch and warnings.
-            nd_task[side]=overlay[side]&&(rt==2||nd_on[side]);
+            // A native RANGE selector can leave an eligible ND with nothing to draw.
+            nd_task[side]=overlay[side]&&(nd_on[side]||(rt==2&&a350_ui&&oans_switch_visible(side)));
             if(rt==2) {
                 advisory_nd[side]=advisory_display_available(side,false);
                 advisory_pfd[side]=advisory_display_available(side,true);
@@ -2192,7 +2196,7 @@ int gauge_draw(XPLMDrawingPhase,int,void*) {
             ++trace.submitted[side];
         }
         if(rt==2)for(int side=0;side<2;++side) {
-            for(bool pfd:{false,true})if(pfd?advisory_pfd[side]:(advisory_nd[side]&&!overlay[side])) {
+            for(bool pfd:{false,true})if(pfd?advisory_pfd[side]:(advisory_nd[side]&&!nd_task[side])) {
                 const auto& uv=aircraft_backend->uv(aircraft_data,side,pfd);
                 render_gain=std::clamp(aircraft_backend->brightness(aircraft_data,side,pfd),0.0,1.0);
                 render_advisory_rect(l+uv[0]*w,b+uv[1]*h,(uv[2]-uv[0])*w,(uv[3]-uv[1])*h,side,pfd);render_gain=1;
@@ -2325,7 +2329,7 @@ void pointer(int id,Vec2 p,Vec2 pixels,XPLMMouseStatus action,bool allow_actions
         // orientation shortcut while their real actions are unimplemented.
         if(id<2&&three_stage_nd()&&nd_on[id]!=0&&p.y>=568&&p.y<598&&
            (nd_on[id]==1||((p.x>=185&&p.x<420)||(p.x>=548&&p.x<594))))return;
-        auto frame=nd_controls(s,ui_model());
+        auto frame=nd_controls(s,ui_model(s.panel));
         filter_aircraft_controls(id,frame);
         const auto* hit=frame.hit(p);
         if(p.y<status_bar_height()&&(!allow_actions||!hit||hit->action!=UiAction::panel_toggle&&hit->action!=UiAction::zoom_in&&hit->action!=UiAction::zoom_out))return;
@@ -2340,7 +2344,7 @@ void pointer(int id,Vec2 p,Vec2 pixels,XPLMMouseStatus action,bool allow_actions
     if(action!=xplm_MouseUp)return;
     const bool moved=g.moved;const Vec2 down=g.down;g.clear();captured_view=-1;
     if(moved||!allow_actions)return;
-    auto frame=nd_controls(s,ui_model());
+    auto frame=nd_controls(s,ui_model(s.panel));
     filter_aircraft_controls(id,frame);
     const auto* before=frame.hit(down);const auto* after=frame.hit(p);
     if(before) {

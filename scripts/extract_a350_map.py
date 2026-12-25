@@ -146,19 +146,173 @@ local function decimate(xs, ys, mind, keep)'''),
          'if k == n or (keep and keep[k]) or (xs[k] - lx) ^ 2 + (ys[k] - ly) ^ 2 >= m2 then'),
         ('local key = math.floor(xs[k] * 50 + 0.5) * 1000003 + math.floor(ys[k] * 50 + 0.5)',
          'local key = ring_vertex_key(xs[k], ys[k])'),
-        ('''            local cx, cy = decimate(xs, ys, 25)
-            if #cx >= 3 then add_chunks(G.pave_c, cx, cy) end
-            local hx, hy = decimate(xs, ys, 8)
-            if #hx >= 3 then add_chunks(G.pave_m, hx, hy) end
-            local fx, fy = fix_ring(decimate(xs, ys, 3))''',
-         '''            -- split_ring needs each visit to a shared vertex to close its loops.
+        # Preserve the shipped mesh tessellation, including overlapping pavement holes.
+        (''.join(lines[1082:1097]).replace('\r\n', '\n'),
+         '''-- Tessellate only the area belonging to this pavement. Drawing holes in the
+-- background colour would also erase any separate pavement below them.
+local function pavement_with_holes(outers, holes)
+    local starts, levels = {}, {}
+    for kind, rings in ipairs({ outers, holes }) do
+        for _, ring in ipairs(rings) do
+            local xs, ys, area = ring[1], ring[2], ring[3]
+            local j = #xs
+            for i = 1, #xs do
+                local y1, y2 = ys[j], ys[i]
+                if y1 ~= y2 then
+                    local lo, hi = j, i
+                    if y1 > y2 then lo, hi = i, j end
+                    local y0, yend = ys[lo], ys[hi]
+                    if not starts[y0] then starts[y0] = {} end
+                    starts[y0][#starts[y0] + 1] = {
+                        x = xs[lo], y = y0, top = yend, slope = (xs[hi] - xs[lo]) / (yend - y0),
+                        kind = kind, step = ((y1 > y2) == (area > 0)) and 1 or -1,
+                    }
+                    levels[y0], levels[yend] = true, true
+                end
+                j = i
+            end
+        end
+    end
+    local ys = {}
+    for y in pairs(levels) do ys[#ys + 1] = y end
+    table.sort(ys)
+    local tris, active, open = {}, {}, {}
+    local function x_at(edge, y)
+        return edge.x + (y - edge.y) * edge.slope
+    end
+    local function emit(span)
+        local y0, y1, left, right = span.bottom, span.top, span.left, span.right
+        local l0, r0, l1, r1 = x_at(left, y0), x_at(right, y0), x_at(left, y1), x_at(right, y1)
+        if r0 - l0 > 1e-8 then
+            tris[#tris + 1] = l0; tris[#tris + 1] = y0
+            tris[#tris + 1] = r0; tris[#tris + 1] = y0
+            tris[#tris + 1] = l1; tris[#tris + 1] = y1
+        end
+        if r1 - l1 > 1e-8 then
+            tris[#tris + 1] = l1; tris[#tris + 1] = y1
+            tris[#tris + 1] = r0; tris[#tris + 1] = y0
+            tris[#tris + 1] = r1; tris[#tris + 1] = y1
+        end
+    end
+    local function band(bottom, top)
+        local mid = (bottom + top) / 2
+        table.sort(active, function(a, b) return x_at(a, mid) < x_at(b, mid) end)
+        -- Keep coverage counts separate so overlapping holes still subtract once.
+        local next_open, left, count = {}, nil, { 0, 0 }
+        for _, edge in ipairs(active) do
+            count[edge.kind] = count[edge.kind] + edge.step
+            local inside = count[1] > 0 and count[2] == 0
+            if inside and not left then
+                left = edge
+            elseif not inside and left then
+                if x_at(edge, mid) - x_at(left, mid) > 1e-8 then
+                    -- Keep one trapezoid across bands that share both edges.
+                    local span = open[left]
+                    if span and span.right == edge then
+                        span.top = top
+                        open[left] = nil
+                    else
+                        span = { left = left, right = edge, bottom = bottom, top = top }
+                    end
+                    next_open[left] = span
+                end
+                left = nil
+            end
+        end
+        for _, edge in ipairs(active) do
+            if open[edge] then emit(open[edge]); open[edge] = nil end
+        end
+        open = next_open
+        geo_tick(#active)
+    end
+    for i = 1, #ys - 1 do
+        local bottom, top = ys[i], ys[i + 1]
+        for j = #active, 1, -1 do
+            if active[j].top == bottom then
+                if open[active[j]] then emit(open[active[j]]); open[active[j]] = nil end
+                table.remove(active, j)
+            end
+        end
+        for _, edge in ipairs(starts[bottom] or {}) do active[#active + 1] = edge end
+        -- Simplifying rings independently can introduce crossings between
+        -- adjacent boundaries. Split these bands where the edge order changes.
+        table.sort(active, function(a, b)
+            local ax, bx = x_at(a, bottom), x_at(b, bottom)
+            if ax == bx then return a.slope < b.slope end
+            return ax < bx
+        end)
+        local cuts = { bottom, top }
+        for j = 2, #active do
+            if x_at(active[j - 1], top) > x_at(active[j], top) + 1e-8 then
+                for a = 1, #active - 1 do
+                    local ax = x_at(active[a], bottom)
+                    for b = a + 1, #active do
+                        local speed = active[a].slope - active[b].slope
+                        if speed > 0 then
+                            local y = bottom + (x_at(active[b], bottom) - ax) / speed
+                            if y > bottom + 1e-8 and y < top - 1e-8 then cuts[#cuts + 1] = y end
+                        end
+                    end
+                end
+                table.sort(cuts)
+                break
+            end
+        end
+        for j = 1, #cuts - 1 do
+            if cuts[j + 1] > cuts[j] then band(cuts[j], cuts[j + 1]) end
+        end
+    end
+    for _, edge in ipairs(active) do if open[edge] then emit(open[edge]) end end
+    return tri_chunks(tris)
+end
+
+local function triangulate_pavement(rings)
+    local outers, holes = {}, {}
+    for ri, ring in ipairs(rings) do
+        local positive = sarea(ring[1], ring[2]) > 0
+        for _, part in ipairs(split_ring(ring[1], ring[2])) do
+            local area = sarea(part[1], part[2])
+            local same_winding = (area > 0) == positive
+            if math.abs(area) > 1 and (ri == 1 or same_winding) then
+                part[3] = area
+                local list = ri == 1 and same_winding and outers or holes
+                list[#list + 1] = part
+            end
+        end
+    end
+    if #holes > 0 then return pavement_with_holes(outers, holes) end
+    local tris = {}
+    for _, ring in ipairs(outers) do
+        for _, coord in ipairs(triangulate(ring[1], ring[2])) do tris[#tris + 1] = coord end
+    end
+    return tri_chunks(tris)
+end
+
+'''),
+        (''.join(lines[1156:1187]).replace('\r\n', '\n'),
+         '''    -- Pavement boundaries and filled meshes at each level of detail.
+    S.status = "Map " .. apt.icao .. ": pavement ..."
+    for _, pg in ipairs(apt.polys) do
+        local fine, medium, coarse = {}, {}, {}
+        for ri, ring in ipairs(pg.rings) do
+            local xs, ys = sample_nodes(to_pts(ring), true)
+            add_chunks(G.pave, xs, ys)
+            -- split_ring needs each visit to a shared vertex to close its loops.
             local keep = repeated_ring_vertices(xs, ys)
             local cx, cy = decimate(xs, ys, 25, keep)
             if #cx >= 3 then add_chunks(G.pave_c, cx, cy) end
             local hx, hy = decimate(xs, ys, 8, keep)
             if #hx >= 3 then add_chunks(G.pave_m, hx, hy) end
-            local fine_x, fine_y = decimate(xs, ys, 3, keep)
-            local fx, fy = fix_ring(fine_x, fine_y)'''),
+            fine[ri] = { fix_ring(decimate(xs, ys, 3, keep)) }
+            medium[ri] = { fix_ring(hx, hy) }
+            coarse[ri] = { fix_ring(cx, cy) }
+            if #medium[ri][1] < 3 then medium[ri] = fine[ri] end
+            if #coarse[ri][1] < 3 then coarse[ri] = medium[ri] end
+            geo_tick(#xs)
+        end
+        local gp = { fill = triangulate_pavement(fine), fill_m = triangulate_pavement(medium),
+                     fill_c = triangulate_pavement(coarse), rings_m = fine }
+'''),
         ('if nm ~= "" and not nm:lower():find("ramp start") then', 'if nm ~= "" then'),
         ('text = table.concat(names, "_"), n = #names',
          'text = table.concat(names, "_"), names = names, n = #names'),
@@ -235,6 +389,8 @@ local LINE_CLASS = { [1] = "cl", [10] = "cl", [51] = "cl", [60] = "cl",
     parts.append('\nA350_buildings_build = buildings_build\nA350_osm_build = buildings_build\nend\n')
     take(4002, 4199, 'font definitions and metrics')
     take(4242, 4704, 'palette, draw buffer, clipping, antialiasing, text, ownship', [
+        ('local function box_text(x, y, str, col, frame_col, bg_col)\n    local w = text_w(str)',
+         'local function box_text(x, y, str, col, frame_col, bg_col, width)\n    local w = width or text_w(str)'),
         # Submit partially visible rotated glyphs; the host viewport scissor
         # clips the excess instead of dropping a whole character at the edge.
         ('if mnx >= 0 and mxx <= W and mny >= 0 and mxy <= Hh then',
@@ -399,8 +555,10 @@ end'''),
             stroke({ (pave_L == 1) and G.pave_c or ((pave_L == 2) and G.pave_m or G.pave) }, MC.shoulder, (sc >= 0.6) and 2 or 1,
                 distance2, allowance)
             DL.n = math.min(DL.n, before + room)'''),
-        ('draw_tris(gp[HOLE[L]], MC.bg, pave_lim + 4000)',
-         'draw_tris(gp[HOLE[L]], MC.bg, pave_lim + 4000 * pave_factor)'),
+        ('    local HOLE = { "holes_c", "holes_m", "holes" }\n', ''),
+        ('''                    if draw_tris(gp[FILL[L]], MC.apron, pave_lim) then
+                        draw_tris(gp[HOLE[L]], MC.bg, pave_lim + 4000)
+                    end''', '                    draw_tris(gp[FILL[L]], MC.apron, pave_lim)'),
         ('-- Gebaeude: aus OpenStreetMap (Terminals cyan, andere blau) - sonst optional geschaetzte Terminals',
          '-- Gebaeude: aus dem Cache (Terminals cyan, andere blau) - sonst optional geschaetzte Terminals'),
         ('if G.osm then', 'if G.buildings then'),
@@ -462,6 +620,15 @@ end'''),
          'P(0, -H2 - 3), P(-7.2, -H2 - 18), P(7.2, -H2 - 18)')
     ])
     take(5807, 6123, 'labels and pilot marks with runway label edits and manual mark colours', [
+        ('for _, e in ipairs(G.lbl) do','for _, e in ipairs(C.taxi_candidates) do'),
+        ('for _, l in ipairs(G.stand_lbls) do\n            if not nd',
+         'for _, l in ipairs(C.stand_candidates) do\n            if not nd'),
+        ('        local tw = text_w(str)\n        local r = { cxp',
+         '''        local tw = G.label_widths[str]
+        if not tw then tw = text_w(str); G.label_widths[str] = tw end
+        local r = { cxp'''),
+        ('box_text(r[1] + 3, r[2] + 2, str, col, frame_col, bg_col)',
+         'box_text(r[1] + 3, r[2] + 2, str, col, frame_col, bg_col, tw)'),
         ('local mp = C.mid[r]', 'local mp = MAPX.visible_runway_label(C,r,tw,TXT.small)'),
         ('''if mp and mp[1] > x0 + 15 and mp[1] < x0 + cw - 15 and mp[2] > y0 + 15 and mp[2] < y0 + ch - 15
                 and r.L * sc > tw * 2.5 then''', 'if mp then'),

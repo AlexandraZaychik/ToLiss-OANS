@@ -2632,8 +2632,8 @@ local function overlap(r, list)
     return false
 end
 
-local function box_text(x, y, str, col, frame_col, bg_col)
-    local w = text_w(str)
+local function box_text(x, y, str, col, frame_col, bg_col, width)
+    local w = width or text_w(str)
     DL.rectf(x - 2, y - 1, x + w + 2, y + FONT_H + 1, bg_col or MC.bg)
     if frame_col then DL.rect(x - 3, y - 2, x + w + 3, y + FONT_H + 2, frame_col, 0, 0, 1.5) end
     DL.text(x, y, col, str)
@@ -3367,13 +3367,14 @@ function MAPX.labels(C)
         return false
     end
     local function place_box(cxp, cyp, str, col, frame_col, force, bg_col, allow_rwy)
-        local tw = text_w(str)
+        local tw = G.label_widths[str]
+        if not tw then tw = text_w(str); G.label_widths[str] = tw end
         local r = { cxp - tw / 2 - 3, cyp - FONT_H / 2 - 2, cxp + tw / 2 + 3, cyp + FONT_H / 2 + 2 }
         if not force and DL.n > 57000 then return nil end -- Eckpunkt-Grenze des Fensters
         if not force and not allow_rwy and on_runway(cxp, cyp, tw / 2 + 4) then return nil end
         if force or not overlap(r, placed) then
             placed[#placed + 1] = r
-            box_text(r[1] + 3, r[2] + 2, str, col, frame_col, bg_col)
+            box_text(r[1] + 3, r[2] + 2, str, col, frame_col, bg_col, tw)
             return r
         end
     end
@@ -3452,7 +3453,7 @@ function MAPX.labels(C)
         local minlen = 18 / sc
         local gap2 = 170 * 170
         local vminx, vmaxx, vminy, vmaxy = C.vminx, C.vmaxx, C.vminy, C.vmaxy
-        for _, e in ipairs(G.lbl) do
+        for _, e in ipairs(C.taxi_candidates) do
             if count >= 110 or e.len < minlen then break end
             local wx, wy = (e.x1 + e.x2) / 2, (e.y1 + e.y2) / 2
             if wx > vminx and wx < vmaxx and wy > vminy and wy < vmaxy then
@@ -3478,7 +3479,7 @@ function MAPX.labels(C)
     -- Namen der Parkpositionen (MARS-Gruppen gemeinsam, z.B. "29_29A_29B"); im ND bei 0,2 NM (ARC, ROSE, PLAN)
     if sc >= (nd and 0.33 or 0.6) then
         local vminx, vmaxx, vminy, vmaxy = C.vminx, C.vmaxx, C.vminy, C.vmaxy
-        for _, l in ipairs(G.stand_lbls) do
+        for _, l in ipairs(C.stand_candidates) do
             if not nd then l.px = nil end
             if l.x > vminx and l.x < vmaxx and l.y > vminy and l.y < vmaxy then
                 local px, py = XY(l.x, l.y)
@@ -3703,6 +3704,47 @@ end
 -- Coordinates enter in metres (east/north), output uses the native 600 square.
 -- A350 algorithms retain their own 300-wide, y-down drawing coordinates.
 
+-- The host always uses the same 300 -> 600 projection, with one pixel AA.
+-- Keep the extracted primitives as a fallback for older hosts.
+if native_map_line and native_map_triangle then
+    function DL.line(x1,y1,x2,y2,col,th)
+        local cost,n=native_map_line(x1,y1,x2,y2,col,th or 1,DL.pad,GLB.wu,GLB.wv,GLB.cap-GLB.n)
+        DL.n,GLB.n=DL.n+cost,GLB.n+n
+    end
+    function DL.tri(x1,y1,x2,y2,x3,y3,col)
+        local cost,n=native_map_triangle(x1,y1,x2,y2,x3,y3,col,DL.pad,GLB.wu,GLB.wv,GLB.cap-GLB.n)
+        DL.n,GLB.n=DL.n+cost,GLB.n+n
+    end
+end
+
+-- Reuse a conservative candidate list while the view moves inside its
+-- margin. Keep upstream priority order and run exact placement every time.
+local function label_candidates(C)
+    local G=C.G
+    local cache=G.label_cache
+    if not cache or C.vminx<cache.left or C.vmaxx>cache.right or
+       C.vminy<cache.top or C.vmaxy>cache.bottom or C.sc~=cache.scale then
+        local margin=48/C.sc
+        cache={left=C.vminx-margin,right=C.vmaxx+margin,top=C.vminy-margin,
+               bottom=C.vmaxy+margin,scale=C.sc,taxi={},stands={}}
+        local function near(x,y)
+            return x>cache.left and x<cache.right and y>cache.top and y<cache.bottom
+        end
+        local minlen=18/C.sc
+        for _,e in ipairs(G.lbl) do
+            if e.len<minlen then break end
+            if near((e.x1+e.x2)/2,(e.y1+e.y2)/2) then cache.taxi[#cache.taxi+1]=e end
+        end
+        if C.sc>=0.33 then
+            for _,l in ipairs(G.stand_lbls) do
+                if near(l.x,l.y) then cache.stands[#cache.stands+1]=l end
+            end
+        end
+        G.label_cache=cache
+    end
+    C.taxi_candidates,C.stand_candidates=cache.taxi,cache.stands
+end
+
 local function run_job(fn)
     local co = coroutine.create(fn)
     repeat
@@ -3816,6 +3858,7 @@ function a350_load(file, offset, icao, fontdir, buildingsfile, ramp_stripes)
     end)
     local G = S.apt.geo
     prepare_stand_names(G)
+    G.label_widths={}
     return G.ref.lat, G.ref.lon, #G.polys, #G.stand_areas, #G.stand_lbls,
            G.buildings and #G.buildings.terms or 0, G.buildings and #G.buildings.bldg or 0,
            S.apt.tower and S.apt.tower.lat, S.apt.tower and S.apt.tower.lon
@@ -4201,6 +4244,7 @@ function a350_render(cx, cy, scale, angle, ax, ay, lat, lon, psi, mag, mode, rng
     else
         MAPX.draw_tower(C)
         select_stand_names(G, simple_stand_names)
+        label_candidates(C)
         MAPX.labels(C)
     end
     end -- static labels and tower (separated from surfaces by the host)
