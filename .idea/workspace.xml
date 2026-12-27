@@ -2,7 +2,10 @@
 <project version="4">
   <component name="ChangeListManager">
     <list default="true" id="139b3fba-6c61-4f33-a29e-ecef0e016617" name="更改" comment="">
+      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/zoomInstaller/mac.mm" beforeDir="false" afterPath="$PROJECT_DIR$/zoomInstaller/mac.mm" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/zoomInstaller/zoom_core.hpp" beforeDir="false" afterPath="$PROJECT_DIR$/zoomInstaller/zoom_core.hpp" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -47,8 +50,8 @@
     <MESSAGE value="support Calibra(lr330)" />
     <MESSAGE value="suppport auto taxi" />
     <MESSAGE value="small fix" />
-    <MESSAGE value="small improve" />
     <MESSAGE value="smaller zoominstaller" />
-    <option name="LAST_COMMIT_MESSAGE" value="smaller zoominstaller" />
+    <MESSAGE value="small improve" />
+    <option name="LAST_COMMIT_MESSAGE" value="small improve" />
   </component>
 </project>

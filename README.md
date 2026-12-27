@@ -2,6 +2,9 @@
 
 **简体中文** | [English](./README_EN.md)
 
+<img src="range_selector.png" width="70%">
+<img src="nd.png" width="70%">
+
 oans 支持:\
 ~ ToLiss 全系列\
 ~ Laminar Research A330（含 Calibra）\
